@@ -13,7 +13,6 @@ import kotlinx.coroutines.launch
 
 enum class DitoView(val label: String) {
     DEVICES("Devices"),
-    BLACKLISTS("Blacklists"),
     LOGIN("Login"),
 }
 
@@ -336,11 +335,7 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
             showToast(e.message ?: "Invalid MAC address")
             return
         }
-        applyWifiChanges(listOf(mac to true), "Added $mac to WiFi blacklist", onSuccess)
-    }
-
-    fun unblockWifiMac(mac: String) {
-        applyWifiChanges(listOf(mac to false), "Removed $mac from WiFi blacklist")
+        applyWifiChanges(listOf(mac to true), "WiFi blocked", onSuccess)
     }
 
     fun addManualInternet(rawMac: String, rawName: String, onSuccess: () -> Unit = {}) {
@@ -351,11 +346,7 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val host = sanitizeHostname(rawName, mac)
-        applyInternetChanges(listOf(Triple(mac, host, true)), "Added $mac to Internet blacklist", onSuccess)
-    }
-
-    fun unblockInternetMac(mac: String, hostname: String) {
-        applyInternetChanges(listOf(Triple(mac, hostname, false)), "Removed $mac from Internet blacklist")
+        applyInternetChanges(listOf(Triple(mac, host, true)), "Internet blocked", onSuccess)
     }
 
     fun saveNickname(mac: String, nickname: String) {

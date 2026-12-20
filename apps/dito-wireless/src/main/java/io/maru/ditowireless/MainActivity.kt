@@ -32,7 +32,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Edit
@@ -142,12 +141,6 @@ private fun DitoAppRoot(state: DitoUiState, viewModel: DitoViewModel) {
                         onClick = { viewModel.setView(DitoView.DEVICES) },
                     )
                     RibbonButton(
-                        icon = Icons.Outlined.Block,
-                        label = "Blacklists",
-                        active = state.view == DitoView.BLACKLISTS,
-                        onClick = { viewModel.setView(DitoView.BLACKLISTS) },
-                    )
-                    RibbonButton(
                         icon = Icons.Outlined.Settings,
                         label = "Login",
                         active = state.view == DitoView.LOGIN,
@@ -177,7 +170,6 @@ private fun DitoAppRoot(state: DitoUiState, viewModel: DitoViewModel) {
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     when (state.view) {
                         DitoView.DEVICES -> DevicesScreen(state = state, viewModel = viewModel)
-                        DitoView.BLACKLISTS -> BlacklistsScreen(state = state, viewModel = viewModel)
                         DitoView.LOGIN -> LoginScreen(state = state, viewModel = viewModel)
                     }
                 }
@@ -381,6 +373,7 @@ private fun DevicesScreen(state: DitoUiState, viewModel: DitoViewModel) {
     val cameras = filtered.filter { it.category == "camera" }
     val otherOnline = filtered.filter { it.online && it.category != "camera" }
     val offlineBlocked = filtered.filter { !it.online && it.category != "camera" }
+    var showBlockMacDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         Modifier.fillMaxSize(),
@@ -404,23 +397,36 @@ private fun DevicesScreen(state: DitoUiState, viewModel: DitoViewModel) {
         }
 
         item {
-            MaruTextField(
-                value = state.searchQuery,
-                onValueChange = { viewModel.setSearchQuery(it) },
-                placeholder = "Search devices...",
-                trailingIcon = if (state.searchQuery.isNotEmpty()) {
-                    {
-                        IconButton(onClick = { viewModel.setSearchQuery("") }) {
-                            Icon(
-                                Icons.Outlined.Close,
-                                contentDescription = "Clear search",
-                                tint = MaruTextFaint,
-                                modifier = Modifier.size(18.dp),
-                            )
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                MaruTextField(
+                    value = state.searchQuery,
+                    onValueChange = { viewModel.setSearchQuery(it) },
+                    placeholder = "Search devices...",
+                    modifier = Modifier.weight(1f),
+                    trailingIcon = if (state.searchQuery.isNotEmpty()) {
+                        {
+                            IconButton(onClick = { viewModel.setSearchQuery("") }) {
+                                Icon(
+                                    Icons.Outlined.Close,
+                                    contentDescription = "Clear search",
+                                    tint = MaruTextFaint,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
                         }
-                    }
-                } else null,
-            )
+                    } else null,
+                )
+                MaruGhostButton(
+                    text = "+ MAC",
+                    enabled = !state.busy && !state.rebooting,
+                    onClick = { showBlockMacDialog = true },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
+                )
+            }
         }
 
         if (cameras.isNotEmpty()) {
@@ -510,6 +516,18 @@ private fun DevicesScreen(state: DitoUiState, viewModel: DitoViewModel) {
         }
 
         item { Spacer(Modifier.height(52.dp)) }
+    }
+
+    if (showBlockMacDialog) {
+        BlockMacDialog(
+            onDismiss = { showBlockMacDialog = false },
+            onBlockWifi = { mac ->
+                viewModel.addManualWifi(mac) { showBlockMacDialog = false }
+            },
+            onBlockNet = { mac, label ->
+                viewModel.addManualInternet(mac, label) { showBlockMacDialog = false }
+            },
+        )
     }
 }
 
@@ -689,199 +707,60 @@ private fun AccessToggleButton(
 }
 
 @Composable
-private fun BlacklistsScreen(state: DitoUiState, viewModel: DitoViewModel) {
-    val router = state.dashboard?.router
-    if (!state.connected || router == null) {
-        Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
-            GlassCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(
-                        "Sign in on Login to view blacklists.",
-                        color = MaruTextMuted,
-                        fontSize = 13.5.sp,
-                    )
-                    MaruPrimaryButton(
-                        text = "Open Login",
-                        onClick = { viewModel.setView(DitoView.LOGIN) },
-                    )
-                }
+private fun BlockMacDialog(
+    onDismiss: () -> Unit,
+    onBlockWifi: (String) -> Unit,
+    onBlockNet: (String, String) -> Unit,
+) {
+    var mac by remember { mutableStateOf("") }
+    var label by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = MaruShape,
+        containerColor = MaruPanelSolid,
+        titleContentColor = MaruTextStrong,
+        textContentColor = MaruTextMuted,
+        title = {
+            Text("Block MAC Address", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                MaruTextField(
+                    value = mac,
+                    onValueChange = { mac = it },
+                    label = "MAC Address",
+                    placeholder = "AA:BB:CC:DD:EE:FF",
+                )
+                MaruTextField(
+                    value = label,
+                    onValueChange = { label = it },
+                    label = "Label (optional)",
+                    placeholder = "e.g. Guest Phone",
+                )
             }
-        }
-        return
-    }
-
-    var wifiMacInput by remember { mutableStateOf("") }
-    var netMacInput by remember { mutableStateOf("") }
-    var netNameInput by remember { mutableStateOf("") }
-
-    val nameByMac = state.dashboard.devices.associate { it.mac.uppercase() to it.displayName }
-
-    LazyColumn(
-        Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        item {
-            GlassCard(Modifier.fillMaxWidth(), border = MaruDangerBorder) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    SectionLabel(
-                        title = "WiFi Blacklist (${router.wifiBlacklist.size}/${router.wifiMaxSlots})",
-                        accent = MaruDanger,
-                    ) {
-                        if (router.wifiMode == "deny") {
-                            TagLabel("Active", color = MaruDanger, border = MaruDangerBorder)
-                        }
-                    }
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        MaruTextField(
-                            value = wifiMacInput,
-                            onValueChange = { wifiMacInput = it },
-                            placeholder = "MAC address",
-                            modifier = Modifier.weight(1f),
-                        )
-                        MaruPrimaryButton(
-                            text = "Block",
-                            containerColor = MaruDangerSolid,
-                            enabled = !state.busy && !state.rebooting && wifiMacInput.isNotBlank(),
-                            onClick = {
-                                viewModel.addManualWifi(wifiMacInput) { wifiMacInput = "" }
-                            },
-                        )
-                    }
-                    if (router.wifiBlacklist.isEmpty()) {
-                        Text(
-                            "No blocked devices",
-                            color = MaruTextFaint,
-                            fontSize = 12.5.sp,
-                        )
-                    } else {
-                        router.wifiBlacklist.forEach { mac ->
-                            MaruDivider()
-                            Row(
-                                Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        nameByMac[mac.uppercase()] ?: mac,
-                                        color = MaruTextStrong,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        mac,
-                                        color = MaruTextMuted,
-                                        fontSize = 11.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                    )
-                                }
-                                MaruGhostButton(
-                                    text = "Unblock",
-                                    border = MaruSuccessBorder,
-                                    contentColor = MaruSuccess,
-                                    enabled = !state.busy && !state.rebooting,
-                                    onClick = { viewModel.unblockWifiMac(mac) },
-                                )
-                            }
-                        }
-                    }
-                }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MaruGhostButton(text = "Cancel", onClick = onDismiss)
+                MaruGhostButton(
+                    text = "Block Net",
+                    border = MaruWarnBorder,
+                    contentColor = MaruWarn,
+                    enabled = mac.isNotBlank(),
+                    onClick = { onBlockNet(mac, label) },
+                )
             }
-        }
-
-        item {
-            GlassCard(Modifier.fillMaxWidth(), border = MaruWarnBorder) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    val activeCount = router.internetBlacklist.count { it.enabled }
-                    SectionLabel(
-                        title = "Internet Blacklist ($activeCount/${router.internetMaxSlots})",
-                        accent = MaruWarn,
-                    ) {
-                        if (router.internetMode == "blacklist") {
-                            TagLabel("Active", color = MaruWarn, border = MaruWarnBorder)
-                        }
-                    }
-                    MaruTextField(
-                        value = netMacInput,
-                        onValueChange = { netMacInput = it },
-                        placeholder = "MAC address",
-                    )
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        MaruTextField(
-                            value = netNameInput,
-                            onValueChange = { netNameInput = it },
-                            placeholder = "Label",
-                            modifier = Modifier.weight(1f),
-                        )
-                        MaruPrimaryButton(
-                            text = "Block",
-                            enabled = !state.busy && !state.rebooting && netMacInput.isNotBlank(),
-                            onClick = {
-                                viewModel.addManualInternet(netMacInput, netNameInput) {
-                                    netMacInput = ""
-                                    netNameInput = ""
-                                }
-                            },
-                        )
-                    }
-                    if (router.internetBlacklist.isEmpty()) {
-                        Text(
-                            "No blocked devices",
-                            color = MaruTextFaint,
-                            fontSize = 12.5.sp,
-                        )
-                    } else {
-                        router.internetBlacklist.forEach { entry ->
-                            MaruDivider()
-                            Row(
-                                Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        nameByMac[entry.mac.uppercase()]
-                                            ?: entry.hostname.ifBlank { entry.mac },
-                                        color = MaruTextStrong,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        "${entry.mac} · #${entry.id}",
-                                        color = MaruTextMuted,
-                                        fontSize = 11.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                    )
-                                }
-                                MaruGhostButton(
-                                    text = "Unblock",
-                                    border = MaruSuccessBorder,
-                                    contentColor = MaruSuccess,
-                                    enabled = !state.busy && !state.rebooting,
-                                    onClick = { viewModel.unblockInternetMac(entry.mac, entry.hostname) },
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        item { Spacer(Modifier.height(52.dp)) }
-    }
+        },
+        confirmButton = {
+            MaruPrimaryButton(
+                text = "Block WiFi",
+                containerColor = MaruDangerSolid,
+                enabled = mac.isNotBlank(),
+                onClick = { onBlockWifi(mac) },
+            )
+        },
+    )
 }
 
 @Composable
