@@ -1,0 +1,37 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle geometric router frame -->
+    <path
+        android:fillColor="#1A1D21"
+        android:strokeColor="#2A7FFF"
+        android:strokeWidth="2.5"
+        android:pathData="M24,24 L84,24 L84,84 L24,84 Z" />
+    <!-- Outer WiFi arc -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#2A7FFF"
+        android:strokeWidth="5"
+        android:strokeLineCap="butt"
+        android:pathData="M34,47 A28,28 0 0,1 74,47" />
+    <!-- Middle WiFi arc -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#5DA0FF"
+        android:strokeWidth="4.5"
+        android:strokeLineCap="butt"
+        android:pathData="M41,56 A19,19 0 0,1 67,56" />
+    <!-- Inner WiFi arc -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#B4D4FF"
+        android:strokeWidth="4"
+        android:strokeLineCap="butt"
+        android:pathData="M47.5,64 A10,10 0 0,1 60.5,64" />
+    <!-- Center router node -->
+    <path
+        android:fillColor="#2A7FFF"
+        android:pathData="M50,69 L58,69 L58,77 L50,77 Z" />
+</vector>
