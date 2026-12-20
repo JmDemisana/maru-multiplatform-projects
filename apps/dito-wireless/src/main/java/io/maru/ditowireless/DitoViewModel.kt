@@ -14,14 +14,14 @@ import kotlinx.coroutines.launch
 enum class DitoView(val label: String) {
     DEVICES("Devices"),
     BLACKLISTS("Blacklists"),
-    LOGIN("Router Login"),
+    LOGIN("Login"),
 }
 
 enum class DeviceFilter(val label: String) {
     ALL("All"),
     ONLINE("Online"),
-    WIFI_BLOCKED("WiFi Blocked"),
-    INTERNET_BLOCKED("Net Blocked"),
+    WIFI_BLOCKED("WiFi"),
+    INTERNET_BLOCKED("Net"),
 }
 
 data class ResolvedDevice(
@@ -66,8 +66,7 @@ data class DitoUiState(
     val busy: Boolean = false,
     val scanningNames: Boolean = false,
     val rebooting: Boolean = false,
-    val autoRefresh: Boolean = true,
-    val statusText: String = "Not connected",
+    val statusText: String = "Offline",
     val errorText: String? = null,
     val toastText: String? = null,
     val dashboard: DashboardData? = null,
@@ -135,12 +134,6 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateRememberCredentials(remember: Boolean) {
         _ui.update { it.copy(rememberCredentials = remember) }
-    }
-
-    fun toggleAutoRefresh() {
-        val next = !_ui.value.autoRefresh
-        _ui.update { it.copy(autoRefresh = next) }
-        showToast(if (next) "Auto-refresh enabled (10s)" else "Auto-refresh paused")
     }
 
     fun dismissToast() {
@@ -216,7 +209,7 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
                         localIp = detectLocalIp(),
                     )
                 }
-                showToast("Connected to DITO router")
+                showToast("Connected")
             } catch (e: Exception) {
                 _ui.update {
                     it.copy(
@@ -257,9 +250,9 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 if (rescanNames) {
-                    showToast("LAN name scan complete")
+                    showToast("Names refreshed")
                 } else if (manual) {
-                    showToast("Device list updated")
+                    showToast("Refreshed")
                 }
             } catch (e: Exception) {
                 _ui.update {
@@ -281,22 +274,18 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
             _ui.update {
                 it.copy(
                     confirmPrompt = ConfirmPrompt(
-                        eyebrow = "SELF LOCKOUT GUARD",
-                        title = "Block this phone from WiFi?",
-                        message = "${device.displayName} (${device.mac}) appears to be this phone. Blocking it will disconnect you from the router right away.",
-                        confirmLabel = "Block WiFi",
-                        onConfirm = { applyWifiChanges(listOf(device.mac to true), "${device.displayName} blocked from WiFi") },
-                    )
+                    eyebrow = "SELF LOCKOUT",
+                    title = "Block this phone?",
+                    message = "This will disconnect your phone from WiFi immediately.",
+                    confirmLabel = "Block",
+                    onConfirm = { applyWifiChanges(listOf(device.mac to true), "WiFi blocked") },
                 )
-            }
-            return
+            )
         }
-        val msg = if (block) {
-            "${device.displayName} blocked from WiFi"
-        } else {
-            "${device.displayName} allowed on WiFi"
-        }
-        applyWifiChanges(listOf(device.mac to block), msg)
+        return
+    }
+    val msg = if (block) "WiFi blocked" else "WiFi allowed"
+    applyWifiChanges(listOf(device.mac to block), msg)
     }
 
     fun toggleInternet(device: ResolvedDevice, block: Boolean) {
@@ -305,14 +294,14 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
             _ui.update {
                 it.copy(
                     confirmPrompt = ConfirmPrompt(
-                        eyebrow = "SELF LOCKOUT GUARD",
+                        eyebrow = "SELF LOCKOUT",
                         title = "Block this phone's internet?",
-                        message = "${device.displayName} (${device.mac}) appears to be this phone. Blocking its internet keeps WiFi connected locally, but cuts web access.",
-                        confirmLabel = "Block Internet",
+                        message = "This will cut internet access on your phone.",
+                        confirmLabel = "Block",
                         onConfirm = {
                             applyInternetChanges(
                                 listOf(Triple(device.mac, host, true)),
-                                "${device.displayName} internet blocked"
+                                "Internet blocked"
                             )
                         },
                     )
@@ -320,11 +309,7 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
-        val msg = if (block) {
-            "${device.displayName} internet blocked"
-        } else {
-            "${device.displayName} internet restored"
-        }
+        val msg = if (block) "Internet blocked" else "Internet allowed"
         applyInternetChanges(listOf(Triple(device.mac, host, block)), msg)
     }
 
@@ -332,11 +317,7 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
         val cameras = _ui.value.dashboard?.devices?.filter { it.category == "camera" }.orEmpty()
         if (cameras.isEmpty()) return
         val changes = cameras.map { it.mac to block }
-        val msg = if (block) {
-            "Blocked ${cameras.size} camera(s) from WiFi"
-        } else {
-            "Allowed ${cameras.size} camera(s) on WiFi"
-        }
+        val msg = if (block) "Cameras WiFi blocked" else "Cameras WiFi allowed"
         applyWifiChanges(changes, msg)
     }
 
@@ -344,11 +325,7 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
         val cameras = _ui.value.dashboard?.devices?.filter { it.category == "camera" }.orEmpty()
         if (cameras.isEmpty()) return
         val changes = cameras.map { Triple(it.mac, it.rawHostname.ifBlank { it.displayName }, block) }
-        val msg = if (block) {
-            "Blocked internet for ${cameras.size} camera(s)"
-        } else {
-            "Restored internet for ${cameras.size} camera(s)"
-        }
+        val msg = if (block) "Cameras net blocked" else "Cameras net allowed"
         applyInternetChanges(changes, msg)
     }
 
@@ -416,10 +393,10 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update {
             it.copy(
                 confirmPrompt = ConfirmPrompt(
-                    eyebrow = "ROUTER REBOOT",
-                    title = "Restart DITO WiFi router?",
-                    message = "This will reboot the router at ${current.routerUrl}. WiFi and internet will drop for about 30 to 90 seconds while it restarts, and this app will reconnect automatically.",
-                    confirmLabel = "Restart WiFi",
+                    eyebrow = "ROUTER",
+                    title = "Restart WiFi?",
+                    message = "Reboot ${current.routerUrl} now? Devices will reconnect in about 30 to 60 seconds.",
+                    confirmLabel = "Restart",
                     onConfirm = { performRestartWifi() },
                 )
             )
@@ -433,20 +410,20 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     rebooting = true,
                     busy = true,
-                    statusText = "Restarting router...",
+                    statusText = "Restarting...",
                     errorText = null,
                 )
             }
             try {
                 client.rebootRouter()
-                showToast("WiFi restart sent. Waiting for router to come back...")
+                showToast("Restarting...")
                 waitForRouterReconnect()
             } catch (e: Exception) {
                 _ui.update {
                     it.copy(
                         rebooting = false,
                         busy = false,
-                        statusText = if (it.connected) "Connected" else "Disconnected",
+                        statusText = if (it.connected) "Connected" else "Offline",
                     )
                 }
                 showToast(e.message ?: "Failed to restart WiFi")
@@ -456,10 +433,9 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun waitForRouterReconnect() {
         val maxAttempts = 30
-        _ui.update { it.copy(statusText = "Rebooting WiFi (10s)...") }
         delay(10_000L)
         for (attempt in 1..maxAttempts) {
-            _ui.update { it.copy(statusText = "Waiting for router ($attempt/$maxAttempts)...") }
+            _ui.update { it.copy(statusText = "Rebooting...") }
             try {
                 val router = client.getState()
                 val dashboard = buildDashboard(router, runDiscovery = false)
@@ -474,7 +450,7 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
                         localIp = detectLocalIp(),
                     )
                 }
-                showToast("Router is back online.")
+                showToast("Back online")
                 return
             } catch (_: Exception) {
                 if (attempt < maxAttempts) {
@@ -486,10 +462,10 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 rebooting = false,
                 busy = false,
-                statusText = "Reconnect timed out",
+                statusText = "Offline",
             )
         }
-        showToast("Router didn't respond yet. Tap Refresh or Reconnect once WiFi is back.")
+        showToast("Reconnect timed out")
     }
 
     private fun applyWifiChanges(
@@ -673,7 +649,7 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
             while (true) {
                 delay(10_000L)
                 val s = _ui.value
-                if (s.autoRefresh && s.connected && s.view != DitoView.LOGIN && !s.busy && !s.rebooting) {
+                if (s.connected && s.view != DitoView.LOGIN && !s.busy && !s.rebooting) {
                     refresh(manual = false, rescanNames = false)
                 }
             }

@@ -8,6 +8,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -31,7 +32,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Autorenew
 import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Devices
@@ -41,7 +41,6 @@ import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.Print
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.PublicOff
-import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Router
 import androidx.compose.material.icons.outlined.Search
@@ -62,7 +61,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -73,7 +71,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -82,6 +82,17 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+
+private val GENERIC_MODELS = setOf(
+    "linklemo wifi camera",
+    "android device",
+    "smartphone",
+    "tablet",
+    "computer",
+    "smart tv",
+    "brother printer",
+    "device",
+)
 
 class MainActivity : ComponentActivity() {
     private val viewModel: DitoViewModel by viewModels()
@@ -118,14 +129,11 @@ private fun DitoAppRoot(state: DitoUiState, viewModel: DitoViewModel) {
                 .imePadding()
         ) {
             Column(Modifier.fillMaxSize()) {
-                // Top 3dp sapphire accent bar
                 Box(Modifier.fillMaxWidth().height(3.dp).background(MaruAccent))
 
-                // Header
-                HeaderBar(state = state, onRefresh = { viewModel.refresh(manual = true) })
+                HeaderBar(state = state)
                 MaruDivider()
 
-                // Single top RibbonBar (no drawer / sidebar)
                 RibbonBar {
                     RibbonButton(
                         icon = Icons.Outlined.Devices,
@@ -141,22 +149,16 @@ private fun DitoAppRoot(state: DitoUiState, viewModel: DitoViewModel) {
                     )
                     RibbonButton(
                         icon = Icons.Outlined.Settings,
-                        label = "Router Login",
+                        label = "Login",
                         active = state.view == DitoView.LOGIN,
                         onClick = { viewModel.setView(DitoView.LOGIN) },
                     )
                     RibbonSeparator()
                     RibbonButton(
                         icon = Icons.Outlined.Search,
-                        label = if (state.scanningNames) "Scanning..." else "Scan Names",
+                        label = if (state.scanningNames) "Scanning..." else "Scan",
                         enabled = state.connected && !state.busy && !state.rebooting,
                         onClick = { viewModel.refresh(manual = true, rescanNames = true) },
-                    )
-                    RibbonButton(
-                        icon = Icons.Outlined.Autorenew,
-                        label = "Auto 10s",
-                        active = state.autoRefresh,
-                        onClick = { viewModel.toggleAutoRefresh() },
                     )
                     RibbonButton(
                         icon = Icons.Outlined.RestartAlt,
@@ -167,26 +169,20 @@ private fun DitoAppRoot(state: DitoUiState, viewModel: DitoViewModel) {
                     )
                     RibbonButton(
                         icon = Icons.Outlined.OpenInBrowser,
-                        label = "DITO Admin",
+                        label = "Admin",
                         onClick = { openRawAdmin() },
                     )
                 }
 
-                // Content area
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     when (state.view) {
                         DitoView.DEVICES -> DevicesScreen(state = state, viewModel = viewModel)
                         DitoView.BLACKLISTS -> BlacklistsScreen(state = state, viewModel = viewModel)
-                        DitoView.LOGIN -> LoginScreen(
-                            state = state,
-                            viewModel = viewModel,
-                            onOpenAdmin = { openRawAdmin() },
-                        )
+                        DitoView.LOGIN -> LoginScreen(state = state, viewModel = viewModel)
                     }
                 }
             }
 
-            // Bottom toast banner
             val toast = state.toastText
             if (toast != null) {
                 Surface(
@@ -222,7 +218,6 @@ private fun DitoAppRoot(state: DitoUiState, viewModel: DitoViewModel) {
         }
     }
 
-    // Rename Dialog
     val renameTarget = state.renameTarget
     if (renameTarget != null) {
         RenameDeviceDialog(
@@ -232,7 +227,6 @@ private fun DitoAppRoot(state: DitoUiState, viewModel: DitoViewModel) {
         )
     }
 
-    // Confirm Action Dialog (Self-lockout / Restart WiFi)
     val prompt = state.confirmPrompt
     if (prompt != null) {
         AlertDialog(
@@ -274,7 +268,18 @@ private fun DitoAppRoot(state: DitoUiState, viewModel: DitoViewModel) {
 }
 
 @Composable
-private fun HeaderBar(state: DitoUiState, onRefresh: () -> Unit) {
+private fun HeaderBar(state: DitoUiState) {
+    val hostText = state.routerUrl
+        .removePrefix("http://")
+        .removePrefix("https://")
+        .trimEnd('/')
+        .ifBlank { "192.168.8.1" }
+
+    val statusText = when {
+        state.rebooting -> "Rebooting"
+        state.connected -> hostText
+        else -> "Offline"
+    }
     val statusColor = when {
         state.rebooting -> MaruWarn
         state.connected -> MaruSuccess
@@ -285,75 +290,42 @@ private fun HeaderBar(state: DitoUiState, onRefresh: () -> Unit) {
         state.connected -> MaruSuccessBorder
         else -> MaruBorderSoft
     }
-    val subtitle = when {
-        state.rebooting -> state.statusText
-        state.connected && state.localIp.isNotEmpty() -> "${state.routerUrl} · Phone ${state.localIp}"
-        state.connected -> state.routerUrl
-        else -> "Sign in to manage devices & access"
-    }
 
     Row(
         Modifier
             .fillMaxWidth()
             .background(MaruPanelDeep)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Icon(
-            Icons.Outlined.Router,
+        Image(
+            painter = painterResource(R.drawable.ic_nami_wifi),
             contentDescription = null,
-            tint = MaruAccent,
-            modifier = Modifier.size(24.dp),
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.size(26.dp),
         )
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                "Dito Wireless Management",
-                color = MaruTextStrong,
-                fontSize = 15.5.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                subtitle,
-                color = MaruTextMuted,
-                fontSize = 11.5.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+        Text(
+            "Dito Wireless",
+            color = MaruTextStrong,
+            fontSize = 15.5.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (state.busy || state.rebooting) {
+            CircularProgressIndicator(
+                color = MaruAccent,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(14.dp),
             )
         }
         TagLabel(
-            text = when {
-                state.rebooting -> "Rebooting"
-                state.connected -> "Online"
-                else -> "Offline"
-            },
+            text = statusText,
             color = statusColor,
             border = statusBorder,
         )
-        if (state.connected) {
-            IconButton(
-                onClick = onRefresh,
-                enabled = !state.busy && !state.rebooting,
-                modifier = Modifier.size(32.dp),
-            ) {
-                if (state.busy || state.rebooting) {
-                    CircularProgressIndicator(
-                        color = MaruAccent,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(16.dp),
-                    )
-                } else {
-                    Icon(
-                        Icons.Outlined.Refresh,
-                        contentDescription = "Refresh",
-                        tint = MaruTextMuted,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-            }
-        }
     }
 }
 
@@ -365,22 +337,15 @@ private fun DevicesScreen(state: DitoUiState, viewModel: DitoViewModel) {
             GlassCard(Modifier.fillMaxWidth()) {
                 Column(
                     Modifier.padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Text(
-                        "Not connected to router",
-                        color = MaruTextStrong,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        "Open Router Login and connect to your DITO gateway (${state.routerUrl}) to view online devices, cameras, and blacklists.",
+                        "Sign in on Login to load devices.",
                         color = MaruTextMuted,
-                        fontSize = 13.sp,
-                        lineHeight = 18.sp,
+                        fontSize = 13.5.sp,
                     )
                     MaruPrimaryButton(
-                        text = "Go to Router Login",
+                        text = "Open Login",
                         onClick = { viewModel.setView(DitoView.LOGIN) },
                     )
                 }
@@ -408,6 +373,7 @@ private fun DevicesScreen(state: DitoUiState, viewModel: DitoViewModel) {
         matchFilter && matchQuery
     }
 
+    val totalCount = allDevices.size
     val onlineCount = allDevices.count { it.online }
     val wifiUsed = if (router.wifiMode == "deny") router.wifiBlacklist.size else 0
     val netUsed = router.internetBlacklist.count { it.enabled }
@@ -421,46 +387,27 @@ private fun DevicesScreen(state: DitoUiState, viewModel: DitoViewModel) {
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // 3 StatTiles
-        item {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                StatTile(
-                    label = "Online",
-                    value = "$onlineCount",
-                    accent = MaruSuccess,
-                    modifier = Modifier.weight(1f),
-                )
-                StatTile(
-                    label = "WiFi Block",
-                    value = "$wifiUsed/${router.wifiMaxSlots}",
-                    accent = MaruDanger,
-                    modifier = Modifier.weight(1f),
-                )
-                StatTile(
-                    label = "Net Block",
-                    value = "$netUsed/${router.internetMaxSlots}",
-                    accent = MaruWarn,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-
-        // Filter row
         item {
             SegmentedRow(
                 options = DeviceFilter.entries,
                 selected = state.filter,
-                label = { it.label },
+                label = { f ->
+                    when (f) {
+                        DeviceFilter.ALL -> "All ($totalCount)"
+                        DeviceFilter.ONLINE -> "Online ($onlineCount)"
+                        DeviceFilter.WIFI_BLOCKED -> "WiFi ($wifiUsed/${router.wifiMaxSlots})"
+                        DeviceFilter.INTERNET_BLOCKED -> "Net ($netUsed/${router.internetMaxSlots})"
+                    }
+                },
                 onSelect = { viewModel.setFilter(it) },
             )
         }
 
-        // Search input
         item {
             MaruTextField(
                 value = state.searchQuery,
                 onValueChange = { viewModel.setSearchQuery(it) },
-                placeholder = "Search name, IP, MAC, or model...",
+                placeholder = "Search devices...",
                 trailingIcon = if (state.searchQuery.isNotEmpty()) {
                     {
                         IconButton(onClick = { viewModel.setSearchQuery("") }) {
@@ -476,26 +423,9 @@ private fun DevicesScreen(state: DitoUiState, viewModel: DitoViewModel) {
             )
         }
 
-        // Collapsible info panel
-        item {
-            InfoPanel(title = "WiFi Access vs Internet Block") {
-                Text(
-                    "WiFi Access (${router.wifiMaxSlots} slots): disconnects the device completely from the router WiFi. Best for kicking unknown devices or cutting camera radio traffic.",
-                    color = MaruTextMuted,
-                    fontSize = 12.sp,
-                    lineHeight = 17.sp,
-                )
-                Text(
-                    "Internet Block (${router.internetMaxSlots} slots): keeps the device on your local LAN while blocking outbound internet access.",
-                    color = MaruTextMuted,
-                    fontSize = 12.sp,
-                    lineHeight = 17.sp,
-                )
-            }
-        }
-
-        // Cameras section
         if (cameras.isNotEmpty()) {
+            val allWifiBlocked = cameras.all { it.wifiBlocked }
+            val allNetBlocked = cameras.all { it.internetBlocked }
             item {
                 Spacer(Modifier.height(2.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -503,42 +433,22 @@ private fun DevicesScreen(state: DitoUiState, viewModel: DitoViewModel) {
                         title = "Cameras (${cameras.size})",
                         accent = MaruAccentText,
                     )
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         MaruGhostButton(
-                            text = "Block WiFi",
-                            border = MaruDangerBorder,
-                            contentColor = MaruDanger,
+                            text = if (allWifiBlocked) "Unblock All WiFi" else "Block All WiFi",
+                            border = if (allWifiBlocked) MaruBorderStrong else MaruDangerBorder,
+                            contentColor = if (allWifiBlocked) MaruTextStrong else MaruDanger,
                             enabled = !state.busy && !state.rebooting,
                             modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                            onClick = { viewModel.toggleAllCamerasWifi(true) },
+                            onClick = { viewModel.toggleAllCamerasWifi(!allWifiBlocked) },
                         )
                         MaruGhostButton(
-                            text = "Allow WiFi",
-                            border = MaruSuccessBorder,
-                            contentColor = MaruSuccess,
+                            text = if (allNetBlocked) "Unblock All Net" else "Block All Net",
+                            border = if (allNetBlocked) MaruBorderStrong else MaruWarnBorder,
+                            contentColor = if (allNetBlocked) MaruTextStrong else MaruWarn,
                             enabled = !state.busy && !state.rebooting,
                             modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                            onClick = { viewModel.toggleAllCamerasWifi(false) },
-                        )
-                        MaruGhostButton(
-                            text = "Cut Net",
-                            border = MaruWarnBorder,
-                            contentColor = MaruWarn,
-                            enabled = !state.busy && !state.rebooting,
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                            onClick = { viewModel.toggleAllCamerasNet(true) },
-                        )
-                        MaruGhostButton(
-                            text = "Restore Net",
-                            border = MaruSuccessBorder,
-                            contentColor = MaruSuccess,
-                            enabled = !state.busy && !state.rebooting,
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                            onClick = { viewModel.toggleAllCamerasNet(false) },
+                            onClick = { viewModel.toggleAllCamerasNet(!allNetBlocked) },
                         )
                     }
                 }
@@ -554,11 +464,10 @@ private fun DevicesScreen(state: DitoUiState, viewModel: DitoViewModel) {
             }
         }
 
-        // Online Devices section
         if (otherOnline.isNotEmpty()) {
             item {
                 Spacer(Modifier.height(2.dp))
-                SectionLabel(title = "Online Devices (${otherOnline.size})", accent = MaruSuccess)
+                SectionLabel(title = "Online (${otherOnline.size})", accent = MaruSuccess)
             }
             items(otherOnline, key = { "on-${it.mac}" }) { device ->
                 DeviceCard(
@@ -571,7 +480,6 @@ private fun DevicesScreen(state: DitoUiState, viewModel: DitoViewModel) {
             }
         }
 
-        // Blocked / Offline section
         if (offlineBlocked.isNotEmpty()) {
             item {
                 Spacer(Modifier.height(2.dp))
@@ -592,7 +500,7 @@ private fun DevicesScreen(state: DitoUiState, viewModel: DitoViewModel) {
             item {
                 GlassCard(Modifier.fillMaxWidth()) {
                     Text(
-                        "No devices match the current filter.",
+                        "No devices match.",
                         color = MaruTextMuted,
                         fontSize = 13.sp,
                         modifier = Modifier.padding(16.dp),
@@ -621,6 +529,21 @@ private fun DeviceCard(
         else -> MaruBorderSoft
     }
 
+    val modelLower = device.model.trim().lowercase()
+    val showModelTag = device.model.isNotBlank() &&
+        modelLower != device.displayName.trim().lowercase() &&
+        modelLower !in GENERIC_MODELS
+
+    val metaText = if (device.online) {
+        buildList {
+            if (device.ip.isNotBlank()) add(device.ip)
+            add(device.mac)
+            if (device.uptime > 0L) add(formatUptime(device.uptime))
+        }.joinToString(" · ")
+    } else {
+        device.mac
+    }
+
     GlassCard(
         modifier = Modifier.fillMaxWidth(),
         border = border,
@@ -630,7 +553,6 @@ private fun DeviceCard(
             Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Top row: icon + name + tags + rename
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -657,30 +579,34 @@ private fun DeviceCard(
                     )
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text(
-                        device.displayName,
-                        color = MaruTextStrong,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        Text(
+                            device.displayName,
+                            color = MaruTextStrong,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
                         if (device.isSelf) {
                             TagLabel("THIS PHONE", color = MaruAccentText, border = MaruAccentBorder)
                         }
-                        if (!device.online) {
-                            TagLabel("OFFLINE", color = MaruTextFaint, border = MaruBorderSoft)
-                        }
-                        if (device.ssid.isNotBlank()) {
-                            TagLabel(device.ssid, color = MaruTextMuted, border = MaruBorderSoft)
-                        } else if (device.model.isNotBlank()) {
+                        if (showModelTag) {
                             TagLabel(device.model, color = MaruTextMuted, border = MaruBorderSoft)
                         }
                     }
+                    Text(
+                        metaText,
+                        color = MaruTextFaint,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 IconButton(onClick = onRename, modifier = Modifier.size(32.dp)) {
                     Icon(
@@ -692,41 +618,10 @@ private fun DeviceCard(
                 }
             }
 
-            // Monospace metadata row
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .background(MaruPanelDeep)
-                    .border(1.dp, MaruBorderSoft)
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    device.ip.ifBlank { "No IP" },
-                    color = MaruTextStrong,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                )
-                Text(
-                    device.mac,
-                    color = MaruTextMuted,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                )
-                Text(
-                    if (device.online) formatUptime(device.uptime) else "Offline",
-                    color = MaruTextFaint,
-                    fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                )
-            }
-
-            // Action buttons
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 AccessToggleButton(
                     icon = if (device.wifiBlocked) Icons.Outlined.WifiOff else Icons.Outlined.Wifi,
-                    label = if (device.wifiBlocked) "WiFi Blocked" else "WiFi Access",
+                    label = if (device.wifiBlocked) "WiFi Blocked" else "WiFi Allowed",
                     blocked = device.wifiBlocked,
                     blockedColor = MaruDanger,
                     blockedBg = MaruDangerBg,
@@ -737,7 +632,7 @@ private fun DeviceCard(
                 )
                 AccessToggleButton(
                     icon = if (device.internetBlocked) Icons.Outlined.PublicOff else Icons.Outlined.Public,
-                    label = if (device.internetBlocked) "Net Blocked" else "Internet",
+                    label = if (device.internetBlocked) "Net Blocked" else "Net Allowed",
                     blocked = device.internetBlocked,
                     blockedColor = MaruWarn,
                     blockedBg = MaruWarnBg,
@@ -799,15 +694,14 @@ private fun BlacklistsScreen(state: DitoUiState, viewModel: DitoViewModel) {
     if (!state.connected || router == null) {
         Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
             GlassCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
-                        "Connect to view blacklists",
-                        color = MaruTextStrong,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
+                        "Sign in on Login to view blacklists.",
+                        color = MaruTextMuted,
+                        fontSize = 13.5.sp,
                     )
                     MaruPrimaryButton(
-                        text = "Go to Router Login",
+                        text = "Open Login",
                         onClick = { viewModel.setView(DitoView.LOGIN) },
                     )
                 }
@@ -827,19 +721,16 @@ private fun BlacklistsScreen(state: DitoUiState, viewModel: DitoViewModel) {
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // WiFi Access Blacklist (8 slots)
         item {
             GlassCard(Modifier.fillMaxWidth(), border = MaruDangerBorder) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     SectionLabel(
-                        title = "WiFi Access Blacklist (${router.wifiBlacklist.size}/${router.wifiMaxSlots})",
+                        title = "WiFi Blacklist (${router.wifiBlacklist.size}/${router.wifiMaxSlots})",
                         accent = MaruDanger,
                     ) {
-                        TagLabel(
-                            text = if (router.wifiMode == "deny") "Active" else "Off",
-                            color = if (router.wifiMode == "deny") MaruDanger else MaruTextFaint,
-                            border = if (router.wifiMode == "deny") MaruDangerBorder else MaruBorderSoft,
-                        )
+                        if (router.wifiMode == "deny") {
+                            TagLabel("Active", color = MaruDanger, border = MaruDangerBorder)
+                        }
                     }
                     Row(
                         Modifier.fillMaxWidth(),
@@ -849,7 +740,7 @@ private fun BlacklistsScreen(state: DitoUiState, viewModel: DitoViewModel) {
                         MaruTextField(
                             value = wifiMacInput,
                             onValueChange = { wifiMacInput = it },
-                            placeholder = "AA:BB:CC:DD:EE:FF",
+                            placeholder = "MAC address",
                             modifier = Modifier.weight(1f),
                         )
                         MaruPrimaryButton(
@@ -863,7 +754,7 @@ private fun BlacklistsScreen(state: DitoUiState, viewModel: DitoViewModel) {
                     }
                     if (router.wifiBlacklist.isEmpty()) {
                         Text(
-                            "No MAC addresses in WiFi Access Blacklist.",
+                            "No blocked devices",
                             color = MaruTextFaint,
                             fontSize = 12.5.sp,
                         )
@@ -905,26 +796,22 @@ private fun BlacklistsScreen(state: DitoUiState, viewModel: DitoViewModel) {
             }
         }
 
-        // Internet Access Blacklist (64 slots)
         item {
             GlassCard(Modifier.fillMaxWidth(), border = MaruWarnBorder) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     val activeCount = router.internetBlacklist.count { it.enabled }
                     SectionLabel(
-                        title = "Internet Access Blacklist ($activeCount/${router.internetMaxSlots})",
+                        title = "Internet Blacklist ($activeCount/${router.internetMaxSlots})",
                         accent = MaruWarn,
                     ) {
-                        TagLabel(
-                            text = if (router.internetMode == "blacklist") "Active" else "Off",
-                            color = if (router.internetMode == "blacklist") MaruWarn else MaruTextFaint,
-                            border = if (router.internetMode == "blacklist") MaruWarnBorder else MaruBorderSoft,
-                        )
+                        if (router.internetMode == "blacklist") {
+                            TagLabel("Active", color = MaruWarn, border = MaruWarnBorder)
+                        }
                     }
                     MaruTextField(
                         value = netMacInput,
                         onValueChange = { netMacInput = it },
-                        label = "MAC Address",
-                        placeholder = "AA:BB:CC:DD:EE:FF",
+                        placeholder = "MAC address",
                     )
                     Row(
                         Modifier.fillMaxWidth(),
@@ -934,7 +821,7 @@ private fun BlacklistsScreen(state: DitoUiState, viewModel: DitoViewModel) {
                         MaruTextField(
                             value = netNameInput,
                             onValueChange = { netNameInput = it },
-                            placeholder = "Device label (optional)",
+                            placeholder = "Label",
                             modifier = Modifier.weight(1f),
                         )
                         MaruPrimaryButton(
@@ -950,7 +837,7 @@ private fun BlacklistsScreen(state: DitoUiState, viewModel: DitoViewModel) {
                     }
                     if (router.internetBlacklist.isEmpty()) {
                         Text(
-                            "No devices in Internet Access Blacklist.",
+                            "No blocked devices",
                             color = MaruTextFaint,
                             fontSize = 12.5.sp,
                         )
@@ -973,7 +860,7 @@ private fun BlacklistsScreen(state: DitoUiState, viewModel: DitoViewModel) {
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
-                                        "${entry.mac} · slot ${entry.id}",
+                                        "${entry.mac} · #${entry.id}",
                                         color = MaruTextMuted,
                                         fontSize = 11.sp,
                                         fontFamily = FontFamily.Monospace,
@@ -1001,7 +888,6 @@ private fun BlacklistsScreen(state: DitoUiState, viewModel: DitoViewModel) {
 private fun LoginScreen(
     state: DitoUiState,
     viewModel: DitoViewModel,
-    onOpenAdmin: () -> Unit,
 ) {
     var showPassword by remember { mutableStateOf(false) }
 
@@ -1014,13 +900,7 @@ private fun LoginScreen(
     ) {
         GlassCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                SectionLabel(title = "DITO Router Login", accent = MaruAccent)
-                Text(
-                    "Connect directly over your home WiFi using the router's local admin credentials.",
-                    color = MaruTextMuted,
-                    fontSize = 12.5.sp,
-                    lineHeight = 18.sp,
-                )
+                SectionLabel(title = "Router Login", accent = MaruAccent)
 
                 val err = state.errorText
                 if (err != null) {
@@ -1052,7 +932,7 @@ private fun LoginScreen(
                     value = state.password,
                     onValueChange = { viewModel.updatePassword(it) },
                     label = "Password",
-                    placeholder = "Router admin password",
+                    placeholder = "Router password",
                     keyboardType = KeyboardType.Password,
                     visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {
@@ -1083,23 +963,17 @@ private fun LoginScreen(
                         ),
                     )
                     Text(
-                        "Remember credentials on this phone",
+                        "Remember login",
                         color = MaruTextStrong,
                         fontSize = 13.sp,
                     )
                 }
 
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MaruGhostButton(
-                        text = "Open Raw DITO Admin",
-                        onClick = onOpenAdmin,
-                        modifier = Modifier.weight(1f),
-                    )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     MaruPrimaryButton(
                         text = if (state.busy) "Connecting..." else "Connect",
                         enabled = !state.busy && !state.rebooting,
                         onClick = { viewModel.connect() },
-                        modifier = Modifier.weight(1f),
                     )
                 }
             }
@@ -1135,23 +1009,18 @@ private fun RenameDeviceDialog(
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                MaruTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    label = "Nickname",
-                    placeholder = "Leave empty to reset",
-                )
-                TextButton(
-                    onClick = { onSave("") },
-                    contentPadding = PaddingValues(0.dp),
-                ) {
-                    Text("Reset to auto-detected name", color = MaruTextMuted, fontSize = 12.sp)
-                }
-            }
+            MaruTextField(
+                value = text,
+                onValueChange = { text = it },
+                label = "Nickname",
+                placeholder = "e.g. Camera 1, House TV",
+            )
         },
         dismissButton = {
-            MaruGhostButton(text = "Cancel", onClick = onDismiss)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MaruGhostButton(text = "Reset", onClick = { onSave("") })
+                MaruGhostButton(text = "Cancel", onClick = onDismiss)
+            }
         },
         confirmButton = {
             MaruPrimaryButton(text = "Save", onClick = { onSave(text) })
