@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.maru.launcher.core.FluentThemeConfig
 import io.maru.launcher.core.LauncherTile
+import io.maru.launcher.core.StartAnimationStyle
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -117,12 +118,61 @@ fun FluentSettingsSheet(
                 )
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Live Tile Notification Previews", color = Color.White, fontSize = 14.sp)
+                Switch(
+                    checked = theme.liveTileNotifications,
+                    onCheckedChange = { enabled -> onUpdateTheme { it.copy(liveTileNotifications = enabled) } }
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Hide Status Bar (Immersive)", color = Color.White, fontSize = 14.sp)
+                Switch(
+                    checked = theme.hideStatusBar,
+                    onCheckedChange = { enabled -> onUpdateTheme { it.copy(hideStatusBar = enabled) } }
+                )
+            }
+
+            Spacer(Modifier.height(8.dp))
+            Text("WINDOWS 10 MOTION STYLE", color = accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                val styles = listOf(
+                    "Turnstile (Win10 Mobile)" to StartAnimationStyle.TURNSTILE,
+                    "Fluent Drill (Win10)" to StartAnimationStyle.FLUENT_DRILL
+                )
+                styles.forEach { (label, style) ->
+                    val selected = theme.animationStyle == style
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(if (selected) accent.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.06f))
+                            .border(1.dp, if (selected) accent else Color.White.copy(alpha = 0.14f), RoundedCornerShape(4.dp))
+                            .clickable { onUpdateTheme { it.copy(animationStyle = style) } }
+                            .padding(vertical = 9.dp, horizontal = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+
             Spacer(Modifier.height(6.dp))
             Text("Tile Scrim Darkness: ${(theme.tileScrimAlpha * 100).toInt()}%", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
             Slider(
                 value = theme.tileScrimAlpha,
                 onValueChange = { v -> onUpdateTheme { it.copy(tileScrimAlpha = v) } },
-                valueRange = 0.05f..0.75f,
+                valueRange = 0.0f..0.70f,
                 colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent)
             )
 

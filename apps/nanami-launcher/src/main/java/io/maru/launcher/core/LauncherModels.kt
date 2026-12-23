@@ -36,16 +36,24 @@ data class DrawerFolder(
     val components: List<String> = emptyList()
 )
 
+enum class StartAnimationStyle {
+    TURNSTILE,
+    FLUENT_DRILL
+}
+
 data class FluentThemeConfig(
     val gridColumns: Int = 6,
-    val tileGapDp: Float = 5f,
-    val tileScrimAlpha: Float = 0.24f,
+    val tileGapDp: Float = 4f,
+    val tileScrimAlpha: Float = 0.08f,
     val wallpaperBlendEnabled: Boolean = true,
     val acrylicBlurDp: Float = 0f,
     val showRevealBorders: Boolean = true,
-    val accentColorHex: Long = 0xFF38BDF8L,
+    val liveTileNotifications: Boolean = true,
+    val accentColorHex: Long = 0xFF0078D7L,
     val hideStatusBar: Boolean = false,
-    val tileCornerRadiusDp: Float = 2f,
+    val hideNavBar: Boolean = false,
+    val tileCornerRadiusDp: Float = 0f,
+    val animationStyle: StartAnimationStyle = StartAnimationStyle.TURNSTILE,
     val iconPackPackage: String? = null,
     val customWallpaperPath: String? = null
 )

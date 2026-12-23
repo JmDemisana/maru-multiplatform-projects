@@ -1,12 +1,10 @@
 package io.maru.launcher.ui
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -23,30 +21,44 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import io.maru.launcher.core.StartAnimationStyle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * Windows 10 Fluent Design tile surface with:
- * - Authentic 3D corner/center perspective tilt on press (Windows Phone / Win10 Start physics)
- * - Fluent Reveal radial spotlight + illuminated border on touch
- * - Non-blocking Turnstile micro-cascade when returning to Start (0ms launch delay!)
+ * Official Microsoft Windows 10 Fluent Design easing curves:
+ * Crisp instant velocity with smooth exponential deceleration and zero rubbery bounce.
+ */
+val FluentDecelerate = CubicBezierEasing(0.1f, 0.9f, 0.2f, 1.0f)
+val FluentAccelerate = CubicBezierEasing(0.7f, 0.0f, 1.0f, 0.5f)
+
+/**
+ * Rich Windows 10 Fluent Design tile surface:
+ * - Authentic Windows 10 Mobile Turnstile fly-left swivel around left screen hinge
+ * - Zero-delay app launch (fires onTap immediately at 0ms while tiles fly left in parallel!)
+ * - Safe recovery so tiles never remain hidden if a target app is missing
+ * - Dual-layer Fluent Acrylic glass edge highlight (top/left specular catch + bottom/right depth)
+ * - Radial Fluent Reveal touch spotlight + crisp 3D pointer-down tilt
  */
 @Composable
 fun FluentTileSurface(
     modifier: Modifier = Modifier,
-    cornerRadiusDp: Float = 2f,
-    scrimAlpha: Float = 0.24f,
+    tileId: String = "",
+    rowIndex: Int = 0,
+    cornerRadiusDp: Float = 0f,
+    scrimAlpha: Float = 0.08f,
     showRevealBorder: Boolean = true,
     customTint: Color? = null,
+    animationStyle: StartAnimationStyle = StartAnimationStyle.TURNSTILE,
     resumeGeneration: Int = 0,
-    cascadeIndex: Int = 0,
+    launchSignal: Pair<Int, String> = 0 to "",
     onTap: (android.graphics.Rect?) -> Unit,
     onLongPress: () -> Unit = {},
     content: @Composable BoxScope.() -> Unit
@@ -56,72 +68,98 @@ fun FluentTileSurface(
     var tileSize by remember { mutableStateOf(IntSize.Zero) }
     var windowBounds by remember { mutableStateOf<android.graphics.Rect?>(null) }
 
-    // Non-blocking Turnstile micro-settle when returning to Start
-    val entranceScale = remember { Animatable(1f) }
-    val entranceRotY = remember { Animatable(0f) }
-    val entranceAlpha = remember { Animatable(1f) }
+    val transRotY = remember { Animatable(0f) }
+    val transScale = remember { Animatable(1f) }
+    val transAlpha = remember { Animatable(1f) }
+    val transOffsetX = remember { Animatable(0f) }
 
+    // 1. Returning to Start: Windows 10 Mobile Turnstile Fly-In from Left Hinge
     LaunchedEffect(resumeGeneration) {
         if (resumeGeneration > 0) {
-            val staggerMs = (cascadeIndex.coerceAtMost(10)) * 12L
-            entranceScale.snapTo(0.95f)
-            entranceRotY.snapTo(-7f)
-            entranceAlpha.snapTo(0.75f)
-            if (staggerMs > 0) delay(staggerMs)
-            launch {
-                entranceScale.animateTo(
-                    1f,
-                    spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium)
-                )
-            }
-            launch {
-                entranceRotY.animateTo(
-                    0f,
-                    spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMedium)
-                )
-            }
-            launch {
-                entranceAlpha.animateTo(1f, tween(150))
+            val staggerMs = (rowIndex.coerceIn(0, 10)) * 22L
+            if (animationStyle == StartAnimationStyle.TURNSTILE) {
+                transRotY.snapTo(74f)
+                transScale.snapTo(1f)
+                transAlpha.snapTo(0f)
+                transOffsetX.snapTo(64f)
+                if (staggerMs > 0) delay(staggerMs)
+                launch { transRotY.animateTo(0f, tween(320, easing = FluentDecelerate)) }
+                launch { transOffsetX.animateTo(0f, tween(320, easing = FluentDecelerate)) }
+                launch { transAlpha.animateTo(1f, tween(210, easing = FluentDecelerate)) }
+            } else {
+                transRotY.snapTo(0f)
+                transScale.snapTo(0.88f)
+                transAlpha.snapTo(0f)
+                transOffsetX.snapTo(0f)
+                if (staggerMs > 0) delay(staggerMs / 2)
+                launch { transScale.animateTo(1f, tween(260, easing = FluentDecelerate)) }
+                launch { transAlpha.animateTo(1f, tween(200, easing = FluentDecelerate)) }
             }
         }
     }
 
-    // Compute authentic Windows 10 Start 3D tilt based on where finger touches the tile
+    // 2. Launching an App: Simultaneous non-blocking Turnstile Fly-Left while app opens at 0ms!
+    LaunchedEffect(launchSignal.first) {
+        if (launchSignal.first > 0) {
+            val isTappedTile = launchSignal.second == tileId
+            val delayMs = if (isTappedTile) 45L else (rowIndex.coerceIn(0, 8)) * 12L
+            if (delayMs > 0) delay(delayMs)
+            if (animationStyle == StartAnimationStyle.TURNSTILE) {
+                launch { transRotY.animateTo(-72f, tween(190, easing = FluentAccelerate)) }
+                launch { transOffsetX.animateTo(-95f, tween(190, easing = FluentAccelerate)) }
+                launch { transAlpha.animateTo(0f, tween(165, easing = FluentAccelerate)) }
+            } else {
+                launch {
+                    transScale.animateTo(
+                        if (isTappedTile) 1.07f else 0.90f,
+                        tween(170, easing = FluentAccelerate)
+                    )
+                }
+                launch { transAlpha.animateTo(0f, tween(150, easing = FluentAccelerate)) }
+            }
+            // Safety recovery if Activity never paused (e.g. uninstalled app or non-launching tap)
+            delay(550)
+            if (transAlpha.value < 0.5f) {
+                transRotY.snapTo(0f)
+                transOffsetX.snapTo(0f)
+                transScale.snapTo(1f)
+                transAlpha.animateTo(1f, tween(180, easing = FluentDecelerate))
+            }
+        }
+    }
+
+    // Crisp Windows 10 pointer-down 3D tilt (fast 80ms ease-out, zero bounce)
     val (targetRotX, targetRotY, targetScale) = if (pressed && tileSize.width > 0 && tileSize.height > 0 && touchOffset != Offset.Unspecified) {
-        val nx = ((touchOffset.x / tileSize.width) - 0.5f) * 2f  // -1..1
-        val ny = ((touchOffset.y / tileSize.height) - 0.5f) * 2f // -1..1
-        Triple(-ny * 6.5f, nx * 6.5f, 0.965f)
+        val nx = ((touchOffset.x / tileSize.width) - 0.5f) * 2f
+        val ny = ((touchOffset.y / tileSize.height) - 0.5f) * 2f
+        Triple(-ny * 5.5f, nx * 5.5f, 0.968f)
     } else {
         Triple(0f, 0f, 1f)
     }
 
     val pressRotX by animateFloatAsState(
         targetValue = targetRotX,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessHigh),
+        animationSpec = tween(durationMillis = if (pressed) 75 else 155, easing = FluentDecelerate),
         label = "tiltX"
     )
     val pressRotY by animateFloatAsState(
         targetValue = targetRotY,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessHigh),
+        animationSpec = tween(durationMillis = if (pressed) 75 else 155, easing = FluentDecelerate),
         label = "tiltY"
     )
     val pressScale by animateFloatAsState(
         targetValue = targetScale,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessHigh),
+        animationSpec = tween(durationMillis = if (pressed) 75 else 155, easing = FluentDecelerate),
         label = "scale"
     )
     val revealAlpha by animateFloatAsState(
         targetValue = if (pressed) 1f else 0f,
-        animationSpec = tween(if (pressed) 70 else 220),
+        animationSpec = tween(if (pressed) 60 else 180, easing = FluentDecelerate),
         label = "reveal"
     )
 
     val shape = RoundedCornerShape(cornerRadiusDp.dp)
-    val borderColor = if (showRevealBorder) {
-        Color.White.copy(alpha = 0.14f + 0.34f * revealAlpha)
-    } else {
-        Color.Transparent
-    }
+    val isTurnstiling = kotlin.math.abs(transRotY.value) > 0.2f
 
     Box(
         modifier = modifier
@@ -136,15 +174,20 @@ fun FluentTileSurface(
                 )
             }
             .graphicsLayer {
-                scaleX = pressScale * entranceScale.value
-                scaleY = pressScale * entranceScale.value
+                transformOrigin = if (isTurnstiling) {
+                    TransformOrigin(0f, 0.5f) // Left-edge door hinge for authentic Windows Turnstile!
+                } else {
+                    TransformOrigin.Center
+                }
+                translationX = transOffsetX.value
+                scaleX = pressScale * transScale.value
+                scaleY = pressScale * transScale.value
                 rotationX = pressRotX
-                rotationY = pressRotY + entranceRotY.value
-                alpha = entranceAlpha.value
-                cameraDistance = 14f * density
+                rotationY = pressRotY + transRotY.value
+                alpha = transAlpha.value
+                cameraDistance = 16f * density
             }
             .clip(shape)
-            .border(1.dp, borderColor, shape)
             .pointerInput(Unit) {
                 detectTapGestures(
                     onPress = { offset ->
@@ -154,7 +197,6 @@ fun FluentTileSurface(
                         pressed = false
                     },
                     onTap = {
-                        // Fire IMMEDIATELY on release (0ms delay!) with exact window bounds
                         onTap(windowBounds)
                     },
                     onLongPress = {
@@ -164,30 +206,35 @@ fun FluentTileSurface(
                 )
             }
     ) {
-        // Wallpaper blend translucent scrim + Fluent Reveal radial spotlight
+        // Rich Windows 10 Fluent Acrylic glass surface + dual-layer specular bevel + Reveal light
         Canvas(modifier = Modifier.fillMaxSize()) {
             val baseColor = customTint ?: Color.Black
-            drawRect(color = baseColor.copy(alpha = scrimAlpha))
+            if (scrimAlpha > 0.005f) {
+                drawRect(color = baseColor.copy(alpha = scrimAlpha))
+            }
 
-            // Subtle top Fluent glass sheen
+            // Luminous Fluent diagonal glass sheen + gentle bottom legibility gradient
             drawRect(
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = 0.07f),
-                        Color.Transparent,
-                        Color.Black.copy(alpha = 0.16f)
-                    )
+                brush = Brush.linearGradient(
+                    colorStops = arrayOf(
+                        0.0f to Color.White.copy(alpha = 0.14f),
+                        0.32f to Color.White.copy(alpha = 0.03f),
+                        0.72f to Color.Transparent,
+                        1.0f to Color.Black.copy(alpha = 0.30f)
+                    ),
+                    start = Offset.Zero,
+                    end = Offset(size.width * 0.35f, size.height)
                 )
             )
 
-            // Fluent Reveal spotlight following press point
+            // Fluent Reveal touch spotlight
             if (revealAlpha > 0.01f && touchOffset != Offset.Unspecified) {
-                val radius = maxOf(size.width, size.height) * 0.85f
+                val radius = maxOf(size.width, size.height) * 0.95f
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            Color.White.copy(alpha = 0.28f * revealAlpha),
-                            Color.White.copy(alpha = 0.06f * revealAlpha),
+                            Color.White.copy(alpha = 0.36f * revealAlpha),
+                            Color.White.copy(alpha = 0.10f * revealAlpha),
                             Color.Transparent
                         ),
                         center = touchOffset,
@@ -195,6 +242,41 @@ fun FluentTileSurface(
                     ),
                     radius = radius,
                     center = touchOffset
+                )
+            }
+
+            // Crisp architectural Fluent dual-layer glass edge catch (top/left bright, bottom/right subtle)
+            if (showRevealBorder) {
+                val stroke = 1.dp.toPx()
+                val topAlpha = (0.24f + 0.42f * revealAlpha).coerceAtMost(0.85f)
+                val bottomAlpha = (0.09f + 0.30f * revealAlpha).coerceAtMost(0.65f)
+                // Top edge highlight
+                drawLine(
+                    color = Color.White.copy(alpha = topAlpha),
+                    start = Offset(0f, stroke / 2f),
+                    end = Offset(size.width, stroke / 2f),
+                    strokeWidth = stroke
+                )
+                // Left edge highlight
+                drawLine(
+                    color = Color.White.copy(alpha = topAlpha * 0.85f),
+                    start = Offset(stroke / 2f, 0f),
+                    end = Offset(stroke / 2f, size.height),
+                    strokeWidth = stroke
+                )
+                // Bottom edge depth
+                drawLine(
+                    color = Color.White.copy(alpha = bottomAlpha),
+                    start = Offset(0f, size.height - stroke / 2f),
+                    end = Offset(size.width, size.height - stroke / 2f),
+                    strokeWidth = stroke
+                )
+                // Right edge depth
+                drawLine(
+                    color = Color.White.copy(alpha = bottomAlpha),
+                    start = Offset(size.width - stroke / 2f, 0f),
+                    end = Offset(size.width - stroke / 2f, size.height),
+                    strokeWidth = stroke
                 )
             }
         }

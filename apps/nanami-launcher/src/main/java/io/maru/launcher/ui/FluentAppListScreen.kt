@@ -1,17 +1,21 @@
 package io.maru.launcher.ui
 
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.view.View
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,12 +34,10 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
@@ -49,9 +51,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -65,11 +67,12 @@ import io.maru.launcher.core.LauncherConfig
 import kotlinx.coroutines.launch
 
 /**
- * Authentic Windows 10 Mobile A-Z App List with:
- * - Instant search bar
- * - Imported Square Home drawer folders (collapsible)
- * - Windows 10 Alphabet Jump Grid overlay (tap any letter header A..Z)
- * - Tap to launch immediately (0ms delay), long-press to pin to Start
+ * Authentic Windows 10 Mobile App List:
+ * - Razor-sharp 0dp architectural Windows 10 geometry (no rounded Android pills)
+ * - Clean translucent backdrop over wallpaper parallax
+ * - Square accent/glass app tiles + clean list typography (no cluttered trailing pin icons)
+ * - Long-press any app for authentic Windows Phone flyout (Pin to Start / App info / Uninstall)
+ * - Iconic Windows Phone lowercase/sharp letter squares + 4x7 Turnstile Alphabet Jump List
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -79,9 +82,11 @@ fun FluentAppListScreen(
     appRepository: AppRepository,
     onLaunchApp: (String?, android.graphics.Rect?, View?) -> Unit,
     onPinApp: (InstalledAppEntry) -> Unit,
+    onAddToDrawerFolder: (folderName: String, app: InstalledAppEntry) -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val anchorView = LocalView.current
     val accent = Color(config.theme.accentColorHex)
     val scope = rememberCoroutineScope()
@@ -90,6 +95,9 @@ fun FluentAppListScreen(
     var query by remember { mutableStateOf("") }
     var showJumpGrid by remember { mutableStateOf(false) }
     var openDrawerFolderId by remember { mutableStateOf<String?>(null) }
+    var contextMenuApp by remember { mutableStateOf<InstalledAppEntry?>(null) }
+    var folderPickerApp by remember { mutableStateOf<InstalledAppEntry?>(null) }
+    var newFolderName by remember { mutableStateOf("") }
 
     val visibleApps = remember(installedApps, config.hiddenComponents, query) {
         val base = installedApps.filterNot {
@@ -101,8 +109,8 @@ fun FluentAppListScreen(
 
     val grouped = remember(visibleApps) {
         visibleApps.groupBy { app ->
-            val first = app.label.firstOrNull()?.uppercaseChar() ?: '#'
-            if (first in 'A'..'Z') first.toString() else "#"
+            val first = app.label.firstOrNull()?.lowercaseChar() ?: '#'
+            if (first in 'a'..'z') first.toString() else "#"
         }.toSortedMap(compareBy<String> { if (it == "#") "0" else it })
     }
 
@@ -111,10 +119,10 @@ fun FluentAppListScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.78f))
+            .background(Color.Black.copy(alpha = 0.84f))
     ) {
-        Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 14.dp)) {
-            // Top Search + Settings Row
+        Column(modifier = Modifier.fillMaxSize().padding(horizontal = 18.dp, vertical = 14.dp)) {
+            // Sharp Windows 10 Mobile Search Box + Settings Gear
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -122,33 +130,30 @@ fun FluentAppListScreen(
                 Row(
                     modifier = Modifier
                         .weight(1f)
-                        .height(42.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(Color.White.copy(alpha = 0.10f))
-                        .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(4.dp))
+                        .height(40.dp)
+                        .background(Color.White.copy(alpha = 0.08f))
+                        .border(1.5.dp, Color.White.copy(alpha = 0.35f))
                         .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Search,
-                        contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.7f),
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
                     Box(modifier = Modifier.weight(1f)) {
                         if (query.isEmpty()) {
                             Text(
-                                text = "Search apps...",
-                                color = Color.White.copy(alpha = 0.45f),
-                                fontSize = 14.sp
+                                text = "Search",
+                                color = Color.White.copy(alpha = 0.50f),
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Light
                             )
                         }
                         BasicTextField(
                             value = query,
                             onValueChange = { query = it },
                             singleLine = true,
-                            textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
+                            textStyle = TextStyle(
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Normal
+                            ),
                             cursorBrush = SolidColor(accent),
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -157,45 +162,42 @@ fun FluentAppListScreen(
                         Icon(
                             imageVector = Icons.Default.Close,
                             contentDescription = "Clear",
-                            tint = Color.White.copy(alpha = 0.7f),
+                            tint = Color.White.copy(alpha = 0.8f),
                             modifier = Modifier
                                 .size(18.dp)
                                 .clickable { query = "" }
                         )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.65f),
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                 }
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(6.dp))
                 IconButton(onClick = onOpenSettings) {
                     Icon(
                         imageVector = Icons.Default.Settings,
-                        contentDescription = "Launcher Settings",
-                        tint = Color.White
+                        contentDescription = "Settings",
+                        tint = Color.White.copy(alpha = 0.85f)
                     )
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(12.dp))
 
             LazyColumn(
                 state = listState,
-                contentPadding = PaddingValues(bottom = 90.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                contentPadding = PaddingValues(bottom = 96.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                // Imported Drawer Folders (when not searching)
+                // Imported Drawer Folders
                 if (query.isBlank() && config.drawerFolders.isNotEmpty()) {
-                    item(key = "folders_header") {
-                        Text(
-                            text = "FOLDERS",
-                            color = accent,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.sp,
-                            modifier = Modifier.padding(vertical = 4.dp)
-                        )
-                    }
                     items(config.drawerFolders, key = { "folder_${it.id}" }) { folder ->
-                        DrawerFolderRow(
+                        WindowsPhoneDrawerFolderRow(
                             folder = folder,
                             expanded = openDrawerFolderId == folder.id,
                             accent = accent,
@@ -207,29 +209,29 @@ fun FluentAppListScreen(
                                 openDrawerFolderId = if (openDrawerFolderId == folder.id) null else folder.id
                             },
                             onLaunchApp = onLaunchApp,
-                            onPinApp = onPinApp
+                            onLongPressApp = { contextMenuApp = it }
                         )
                     }
                     item(key = "folders_spacer") { Spacer(Modifier.height(10.dp)) }
                 }
 
-                // A-Z Grouped Apps
+                // Authentic Windows 10 Mobile A-Z List
                 grouped.forEach { (letter, appsInGroup) ->
                     item(key = "hdr_$letter") {
                         Box(
                             modifier = Modifier
-                                .padding(top = 8.dp, bottom = 4.dp)
-                                .size(34.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .border(1.5.dp, accent, RoundedCornerShape(2.dp))
-                                .clickable { showJumpGrid = true },
-                            contentAlignment = Alignment.Center
+                                .padding(top = 12.dp, bottom = 6.dp)
+                                .size(40.dp)
+                                .border(1.5.dp, accent)
+                                .clickable { showJumpGrid = true }
+                                .padding(start = 6.dp, bottom = 3.dp),
+                            contentAlignment = Alignment.BottomStart
                         ) {
                             Text(
                                 text = letter,
                                 color = accent,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.Light
                             )
                         }
                     }
@@ -241,69 +243,196 @@ fun FluentAppListScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(3.dp))
                                 .combinedClickable(
                                     onClick = { onLaunchApp(app.componentKey, null, anchorView) },
-                                    onLongClick = { onPinApp(app) }
+                                    onLongClick = { contextMenuApp = app }
                                 )
-                                .padding(vertical = 8.dp, horizontal = 4.dp),
+                                .padding(vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (iconBmp != null) {
-                                Image(
-                                    bitmap = iconBmp,
-                                    contentDescription = app.label,
-                                    modifier = Modifier.size(36.dp)
-                                )
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .size(36.dp)
-                                        .background(accent.copy(alpha = 0.25f), RoundedCornerShape(4.dp)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(app.label.take(1).uppercase(), color = Color.White)
+                            // Sharp Windows Phone 40dp square app tile badge
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .background(accent.copy(alpha = 0.22f))
+                                    .border(0.75.dp, Color.White.copy(alpha = 0.14f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (iconBmp != null) {
+                                    Image(
+                                        bitmap = iconBmp,
+                                        contentDescription = app.label,
+                                        modifier = Modifier.size(30.dp)
+                                    )
+                                } else {
+                                    Text(
+                                        text = app.label.take(1).uppercase(),
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Light,
+                                        fontSize = 18.sp
+                                    )
                                 }
                             }
                             Spacer(Modifier.width(14.dp))
                             Text(
                                 text = app.label,
                                 color = Color.White,
-                                fontSize = 15.sp,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Light,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
-                            IconButton(
-                                onClick = { onPinApp(app) },
-                                modifier = Modifier.size(30.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.PushPin,
-                                    contentDescription = "Pin to Start",
-                                    tint = Color.White.copy(alpha = 0.35f),
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
                         }
                     }
                 }
             }
         }
 
-        // Authentic Windows 10 Mobile Alphabet Jump Grid Overlay
-        AnimatedVisibility(
-            visible = showJumpGrid,
-            enter = fadeIn() + scaleIn(initialScale = 0.92f),
-            exit = fadeOut() + scaleOut(targetScale = 0.92f)
-        ) {
-            val allLetters = listOf("#") + ('A'..'Z').map { it.toString() }
+        // Authentic Windows Phone Long-Press Flyout Menu (Pin to Start / App info / Uninstall)
+        contextMenuApp?.let { app ->
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.92f))
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .clickable { contextMenuApp = null },
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth(0.78f)
+                        .background(Color(0xFF141414))
+                        .border(1.5.dp, Color.White.copy(alpha = 0.28f))
+                        .padding(vertical = 8.dp)
+                ) {
+                    Text(
+                        text = app.label,
+                        color = accent,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
+                    )
+                    WindowsFlyoutItem("Pin to Start") {
+                        onPinApp(app)
+                        contextMenuApp = null
+                    }
+                    WindowsFlyoutItem("Add to App List folder") {
+                        folderPickerApp = app
+                        newFolderName = ""
+                        contextMenuApp = null
+                    }
+                    WindowsFlyoutItem("App info") {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                    data = Uri.parse("package:${app.packageName}")
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                            )
+                        }
+                        contextMenuApp = null
+                    }
+                    WindowsFlyoutItem("Uninstall") {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Intent.ACTION_DELETE).apply {
+                                    data = Uri.parse("package:${app.packageName}")
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                            )
+                        }
+                        contextMenuApp = null
+                    }
+                }
+            }
+        }
+
+        // App List Folder Picker / Creator Dialog (sharp Windows 10 Fluent style)
+        folderPickerApp?.let { app ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .clickable { folderPickerApp = null },
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth(0.82f)
+                        .background(Color(0xFF141414))
+                        .border(1.5.dp, Color.White.copy(alpha = 0.28f))
+                        .padding(16.dp)
+                ) {
+                    Text(
+                        text = "Add ${app.label} to folder",
+                        color = accent,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    config.drawerFolders.forEach { folder ->
+                        WindowsFlyoutItem(folder.name) {
+                            onAddToDrawerFolder(folder.name, app)
+                            folderPickerApp = null
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(38.dp)
+                            .background(Color.White.copy(alpha = 0.08f))
+                            .border(1.dp, accent.copy(alpha = 0.7f))
+                            .padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(modifier = Modifier.weight(1f)) {
+                            if (newFolderName.isEmpty()) {
+                                Text("New folder name...", color = Color.White.copy(alpha = 0.45f), fontSize = 14.sp)
+                            }
+                            BasicTextField(
+                                value = newFolderName,
+                                onValueChange = { newFolderName = it },
+                                singleLine = true,
+                                textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
+                                cursorBrush = SolidColor(accent),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        Text(
+                            text = "Create",
+                            color = accent,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clickable {
+                                    if (newFolderName.isNotBlank()) {
+                                        onAddToDrawerFolder(newFolderName, app)
+                                        folderPickerApp = null
+                                    }
+                                }
+                                .padding(horizontal = 6.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Iconic Windows 10 Mobile 4x7 Alphabet Jump List Overlay (crisp FluentDecelerate zoom)
+        AnimatedVisibility(
+            visible = showJumpGrid,
+            enter = fadeIn(tween(170, easing = FluentDecelerate)) +
+                scaleIn(tween(210, easing = FluentDecelerate), initialScale = 0.88f),
+            exit = fadeOut(tween(130, easing = FluentAccelerate)) +
+                scaleOut(tween(150, easing = FluentAccelerate), targetScale = 0.90f)
+        ) {
+            val allLetters = listOf("#") + ('a'..'z').map { it.toString() }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.95f))
                     .clickable { showJumpGrid = false }
-                    .padding(24.dp),
+                    .padding(horizontal = 24.dp, vertical = 32.dp),
                 contentAlignment = Alignment.Center
             ) {
                 LazyVerticalGrid(
@@ -316,35 +445,26 @@ fun FluentAppListScreen(
                         val enabled = ch in availableLetters
                         Box(
                             modifier = Modifier
-                                .height(58.dp)
-                                .clip(RoundedCornerShape(3.dp))
-                                .background(
-                                    if (enabled) accent.copy(alpha = 0.22f)
-                                    else Color.White.copy(alpha = 0.04f)
-                                )
-                                .border(
-                                    1.dp,
-                                    if (enabled) accent.copy(alpha = 0.7f) else Color.White.copy(alpha = 0.08f),
-                                    RoundedCornerShape(3.dp)
-                                )
+                                .height(62.dp)
+                                .background(if (enabled) accent else Color(0xFF1A1A1A))
                                 .clickable(enabled = enabled) {
                                     showJumpGrid = false
-                                    // Compute target item index in LazyColumn
                                     var targetIdx = if (query.isBlank() && config.drawerFolders.isNotEmpty()) {
-                                        config.drawerFolders.size + 2
+                                        config.drawerFolders.size + 1
                                     } else 0
                                     for ((k, list) in grouped) {
                                         if (k == ch) break
                                         targetIdx += 1 + list.size
                                     }
                                     scope.launch { listState.scrollToItem(targetIdx) }
-                                },
-                            contentAlignment = Alignment.Center
+                                }
+                                .padding(start = 10.dp, bottom = 6.dp),
+                            contentAlignment = Alignment.BottomStart
                         ) {
                             Text(
                                 text = ch,
-                                color = if (enabled) Color.White else Color.White.copy(alpha = 0.22f),
-                                fontSize = 22.sp,
+                                color = if (enabled) Color.White else Color.White.copy(alpha = 0.25f),
+                                fontSize = 26.sp,
                                 fontWeight = FontWeight.Light
                             )
                         }
@@ -356,7 +476,25 @@ fun FluentAppListScreen(
 }
 
 @Composable
-private fun DrawerFolderRow(
+private fun WindowsFlyoutItem(label: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onClick() }
+            .padding(horizontal = 18.dp, vertical = 13.dp)
+    ) {
+        Text(
+            text = label,
+            color = Color.White,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Light
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun WindowsPhoneDrawerFolderRow(
     folder: DrawerFolder,
     expanded: Boolean,
     accent: Color,
@@ -366,37 +504,35 @@ private fun DrawerFolderRow(
     anchorView: View,
     onToggle: () -> Unit,
     onLaunchApp: (String?, android.graphics.Rect?, View?) -> Unit,
-    onPinApp: (InstalledAppEntry) -> Unit
+    onLongPressApp: (InstalledAppEntry) -> Unit
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(3.dp))
-                .background(if (expanded) Color.White.copy(alpha = 0.08f) else Color.Transparent)
                 .clickable { onToggle() }
-                .padding(vertical = 8.dp, horizontal = 6.dp),
+                .padding(vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
                 modifier = Modifier
-                    .size(36.dp)
-                    .background(accent.copy(alpha = 0.22f), RoundedCornerShape(3.dp)),
+                    .size(40.dp)
+                    .background(accent),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Default.Folder,
                     contentDescription = null,
-                    tint = accent,
-                    modifier = Modifier.size(20.dp)
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp)
                 )
             }
             Spacer(Modifier.width(14.dp))
             Text(
-                text = "${folder.name} (${folder.components.size})",
+                text = folder.name,
                 color = Color.White,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Medium
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Light
             )
         }
 
@@ -404,7 +540,7 @@ private fun DrawerFolderRow(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 24.dp, top = 4.dp, bottom = 6.dp)
+                    .padding(start = 24.dp, top = 4.dp, bottom = 8.dp)
             ) {
                 folder.components.forEach { comp ->
                     val matched = installedApps.firstOrNull {
@@ -416,25 +552,30 @@ private fun DrawerFolderRow(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onLaunchApp(matched?.componentKey ?: comp, null, anchorView) }
-                            .padding(vertical = 6.dp),
+                            .combinedClickable(
+                                onClick = { onLaunchApp(matched?.componentKey ?: comp, null, anchorView) },
+                                onLongClick = { if (matched != null) onLongPressApp(matched) }
+                            )
+                            .padding(vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (bmp != null) {
-                            Image(bitmap = bmp, contentDescription = label, modifier = Modifier.size(28.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .background(accent.copy(alpha = 0.2f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (bmp != null) {
+                                Image(bitmap = bmp, contentDescription = label, modifier = Modifier.size(24.dp))
+                            }
                         }
                         Spacer(Modifier.width(12.dp))
-                        Text(text = label, color = Color.White.copy(alpha = 0.9f), fontSize = 14.sp, modifier = Modifier.weight(1f))
-                        if (matched != null) {
-                            Text(
-                                text = "Pin",
-                                color = accent,
-                                fontSize = 12.sp,
-                                modifier = Modifier
-                                    .clickable { onPinApp(matched) }
-                                    .padding(horizontal = 8.dp, vertical = 2.dp)
-                            )
-                        }
+                        Text(
+                            text = label,
+                            color = Color.White.copy(alpha = 0.92f),
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Light
+                        )
                     }
                 }
             }

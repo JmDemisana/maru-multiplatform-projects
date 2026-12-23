@@ -123,6 +123,7 @@ object SquareHomeImporter {
         }.getOrNull()
 
         val hideStatus = prefsObj?.get("hideStatus")?.asBoolean ?: false
+        val hideNavi = prefsObj?.get("hideNavi")?.asBoolean ?: false
         val tileSpacingPct = prefsObj?.get("tileSpacing")?.asInt ?: 100
         val gapDp = ((tileSpacingPct / 100f) * 5f).coerceIn(2f, 12f)
         val iconPack = detectedIconPacks
@@ -134,11 +135,15 @@ object SquareHomeImporter {
         val theme = FluentThemeConfig(
             gridColumns = 6,
             tileGapDp = gapDp,
-            tileScrimAlpha = 0.24f,
+            tileScrimAlpha = 0.08f,
             wallpaperBlendEnabled = true,
             acrylicBlurDp = 0f,
             showRevealBorders = true,
+            liveTileNotifications = true,
             hideStatusBar = hideStatus,
+            hideNavBar = hideNavi,
+            tileCornerRadiusDp = 0f,
+            animationStyle = StartAnimationStyle.TURNSTILE,
             iconPackPackage = iconPack
         )
 

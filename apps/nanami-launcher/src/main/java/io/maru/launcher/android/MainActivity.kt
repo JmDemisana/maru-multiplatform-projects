@@ -1,6 +1,5 @@
 package io.maru.launcher.android
 
-import android.appwidget.AppWidgetManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -39,10 +38,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import io.maru.launcher.core.LauncherTile
 import io.maru.launcher.ui.FluentAppListScreen
 import io.maru.launcher.ui.FluentSettingsSheet
@@ -55,6 +58,7 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: LauncherViewModel by viewModels()
     private val resumeGeneration = mutableIntStateOf(0)
+    private val launchSignal = mutableStateOf(0 to "")
 
     private var pendingWidgetParentId: String? = null
     private var pendingWidgetChildId: String? = null
@@ -112,6 +116,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val state by viewModel.uiState.collectAsState()
             val badges by NotificationBadgeService.badgeCounts.collectAsState()
+            val livePreviews by NotificationBadgeService.livePreviews.collectAsState()
             val badgesConnected by NotificationBadgeService.isConnected.collectAsState()
             val pagerState = rememberPagerState(pageCount = { 2 })
             val scope = rememberCoroutineScope()
@@ -119,7 +124,28 @@ class MainActivity : ComponentActivity() {
             var showSettings by remember { mutableStateOf(false) }
             var activeTileMenu by remember { mutableStateOf<LauncherTile?>(null) }
 
-            // Auto-dismiss toast banner
+            val isStarterLayout = remember(state.config.startTiles) {
+                state.config.startTiles.isNotEmpty() &&
+                    state.config.startTiles.all { it.id.startsWith("starter_") }
+            }
+
+            // Apply edge-to-edge immersive status/nav bar preferences
+            LaunchedEffect(state.config.theme.hideStatusBar, state.config.theme.hideNavBar) {
+                val controller = WindowCompat.getInsetsController(window, window.decorView)
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                if (state.config.theme.hideStatusBar) {
+                    controller.hide(WindowInsetsCompat.Type.statusBars())
+                } else {
+                    controller.show(WindowInsetsCompat.Type.statusBars())
+                }
+                if (state.config.theme.hideNavBar) {
+                    controller.hide(WindowInsetsCompat.Type.navigationBars())
+                } else {
+                    controller.show(WindowInsetsCompat.Type.navigationBars())
+                }
+            }
+
             LaunchedEffect(state.statusBanner) {
                 if (state.statusBanner != null) {
                     delay(3200)
@@ -127,7 +153,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Pressing Back on App List or open folder returns cleanly to Start
             BackHandler(enabled = pagerState.currentPage != 0 || state.expandedFolderId != null) {
                 if (state.expandedFolderId != null) {
                     viewModel.closeInlineFolder()
@@ -136,48 +161,75 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            // Keep root Transparent when no custom wallpaper is loaded so Android's live system
+            // wallpaper shines right through the Start tile cutouts immediately!
+            val wp = state.wallpaperBitmap
+            val rootBg = if (!state.config.theme.wallpaperBlendEnabled) {
+                Color.Black
+            } else {
+                Color.Transparent
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black)
+                    .background(rootBg)
             ) {
-                // Full-bleed Wallpaper Blend Layer (with optional hardware Acrylic blur)
-                val wp = state.wallpaperBitmap
+                // Full-bleed Custom Wallpaper Blend Layer with subtle horizontal parallax
                 if (state.config.theme.wallpaperBlendEnabled && wp != null) {
                     val blurDp = state.config.theme.acrylicBlurDp
+                    val parallaxOffset = (pagerState.currentPage + pagerState.currentPageOffsetFraction) * -28f
                     Image(
                         bitmap = wp,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = 1.06f
+                                scaleY = 1.06f
+                                translationX = parallaxOffset
+                            }
                             .then(if (blurDp > 0.5f) Modifier.blur(blurDp.dp) else Modifier)
                     )
                 }
 
+                val insetMod = Modifier
+                    .fillMaxSize()
+                    .then(if (!state.config.theme.hideStatusBar) Modifier.statusBarsPadding() else Modifier)
+                    .then(if (!state.config.theme.hideNavBar) Modifier.navigationBarsPadding() else Modifier)
+
                 HorizontalPager(
                     state = pagerState,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .statusBarsPadding()
-                        .navigationBarsPadding()
+                    modifier = insetMod
                 ) { page ->
                     if (page == 0) {
                         FluentStartScreen(
                             config = state.config,
                             installedApps = state.installedApps,
                             badgeCounts = badges,
+                            livePreviews = livePreviews,
                             expandedFolderId = state.expandedFolderId,
                             resumeGeneration = resumeGeneration.intValue,
+                            launchSignal = launchSignal.value,
+                            isStarterLayout = isStarterLayout,
                             appRepository = viewModel.appRepository,
                             widgetHostManager = viewModel.widgetHostManager,
-                            onLaunchApp = { comp, bounds, view ->
+                            onLaunchApp = { tileId, comp, bounds, view ->
+                                // Launch IMMEDIATELY on frame 0 + trigger non-blocking Turnstile Fly-Left!
+                                launchSignal.value = (launchSignal.value.first + 1) to tileId
                                 viewModel.launchApp(comp, bounds, view)
                             },
                             onToggleFolder = { viewModel.toggleInlineFolder(it) },
                             onTileLongPress = { activeTileMenu = it },
                             onBindWidgetRequest = { parentId, childId, provider ->
                                 requestBindWidget(parentId, childId, provider)
+                            },
+                            onImportSquareHomeZip = {
+                                pickSquareHomeZip.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+                            },
+                            onOpenAllApps = {
+                                scope.launch { pagerState.animateScrollToPage(1) }
                             },
                             onOpenSettings = { showSettings = true }
                         )
@@ -190,20 +242,20 @@ class MainActivity : ComponentActivity() {
                                 viewModel.launchApp(comp, bounds, view)
                             },
                             onPinApp = { viewModel.pinAppToStart(it) },
+                            onAddToDrawerFolder = { name, app -> viewModel.addAppToDrawerFolder(name, app) },
                             onOpenSettings = { showSettings = true }
                         )
                     }
                 }
 
-                // Floating Status Banner
                 state.statusBanner?.let { msg ->
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .navigationBarsPadding()
                             .padding(bottom = 20.dp, start = 20.dp, end = 20.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(Color(0xEE141B2D))
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color(0xEE111827))
                             .clickable { viewModel.clearBanner() }
                             .padding(horizontal = 16.dp, vertical = 10.dp)
                     ) {
@@ -264,7 +316,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Triggers crisp non-blocking Windows 10 Turnstile micro-settle on return to Start
+        // Authentic Windows 10 Turnstile In on return to Start!
         resumeGeneration.intValue += 1
     }
 
@@ -284,7 +336,6 @@ class MainActivity : ComponentActivity() {
         val allocatedId = viewModel.widgetHostManager.allocateWidgetId()
         val bindIntent = viewModel.widgetHostManager.tryBindOrCreateIntent(allocatedId, cn)
         if (bindIntent == null) {
-            // Silently bound!
             viewModel.attachBoundWidget(parentTileId, childWidgetId, allocatedId)
         } else {
             pendingWidgetParentId = parentTileId

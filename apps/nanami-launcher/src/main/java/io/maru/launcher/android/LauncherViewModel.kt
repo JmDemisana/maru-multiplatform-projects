@@ -122,6 +122,38 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
         showBanner("Pinned ${app.label} to Start")
     }
 
+    fun addAppToDrawerFolder(folderName: String, app: InstalledAppEntry) {
+        val cleanName = folderName.trim().takeIf { it.isNotBlank() } ?: return
+        val current = _uiState.value.config
+        val existing = current.drawerFolders.firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
+        val updatedFolders = if (existing != null) {
+            current.drawerFolders.map { f ->
+                if (f.id == existing.id && app.componentKey !in f.components) {
+                    f.copy(components = f.components + app.componentKey)
+                } else f
+            }
+        } else {
+            current.drawerFolders + io.maru.launcher.core.DrawerFolder(
+                id = "df_${UUID.randomUUID().toString().take(8)}",
+                name = cleanName,
+                components = listOf(app.componentKey)
+            )
+        }.sortedBy { it.name.lowercase() }
+        updateConfig(current.copy(drawerFolders = updatedFolders))
+        showBanner("Added ${app.label} to $cleanName")
+    }
+
+    fun removeAppFromDrawerFolder(folderId: String, componentKey: String) {
+        val current = _uiState.value.config
+        val updated = current.drawerFolders.mapNotNull { f ->
+            if (f.id == folderId) {
+                val rem = f.components.filterNot { it == componentKey }
+                if (rem.isEmpty()) null else f.copy(components = rem)
+            } else f
+        }
+        updateConfig(current.copy(drawerFolders = updated))
+    }
+
     fun unpinTile(tileId: String) {
         val current = _uiState.value.config
         val target = current.startTiles.firstOrNull { it.id == tileId }

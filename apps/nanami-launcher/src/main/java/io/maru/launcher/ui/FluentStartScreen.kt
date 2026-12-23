@@ -2,6 +2,7 @@ package io.maru.launcher.ui
 
 import android.view.View
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -10,6 +11,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -30,13 +32,20 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Widgets
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,6 +58,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
@@ -60,6 +70,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import io.maru.launcher.android.AppRepository
+import io.maru.launcher.android.LiveTilePreview
 import io.maru.launcher.android.WidgetHostManager
 import io.maru.launcher.core.FluentThemeConfig
 import io.maru.launcher.core.GridPackingEngine
@@ -67,20 +78,26 @@ import io.maru.launcher.core.InstalledAppEntry
 import io.maru.launcher.core.LauncherConfig
 import io.maru.launcher.core.LauncherTile
 import io.maru.launcher.core.TileKind
+import kotlinx.coroutines.delay
 
 @Composable
 fun FluentStartScreen(
     config: LauncherConfig,
     installedApps: List<InstalledAppEntry>,
     badgeCounts: Map<String, Int>,
+    livePreviews: Map<String, LiveTilePreview>,
     expandedFolderId: String?,
     resumeGeneration: Int,
+    launchSignal: Pair<Int, String>,
+    isStarterLayout: Boolean,
     appRepository: AppRepository,
     widgetHostManager: WidgetHostManager,
-    onLaunchApp: (String?, android.graphics.Rect?, View?) -> Unit,
+    onLaunchApp: (tileId: String, component: String?, bounds: android.graphics.Rect?, view: View?) -> Unit,
     onToggleFolder: (String) -> Unit,
     onTileLongPress: (LauncherTile) -> Unit,
     onBindWidgetRequest: (parentTileId: String, childWidgetId: String?, provider: String) -> Unit,
+    onImportSquareHomeZip: () -> Unit,
+    onOpenAllApps: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -89,6 +106,7 @@ fun FluentStartScreen(
     val scrollState = rememberScrollState()
     val cols = theme.gridColumns.coerceAtLeast(4)
     val gap = theme.tileGapDp.dp
+    val accent = Color(theme.accentColorHex)
 
     val expandedFolder = remember(expandedFolderId, config.startTiles) {
         config.startTiles.firstOrNull { it.id == expandedFolderId && it.kind == TileKind.FOLDER }
@@ -98,8 +116,15 @@ fun FluentStartScreen(
         GridPackingEngine.totalRows(it.folderChildren).coerceAtLeast(2)
     } ?: 0
 
-    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                detectTapGestures(onLongPress = { onOpenSettings() })
+            }
+    ) {
         val horizontalPad = gap
+        val topPad = if (isStarterLayout) 64.dp else gap
         val usableWidth = (maxWidth - horizontalPad * 2).coerceAtLeast(120.dp)
         val cellSize = (usableWidth - gap * (cols - 1)) / cols
         val step = cellSize + gap
@@ -109,23 +134,24 @@ fun FluentStartScreen(
         } else 0.dp
 
         val baseRows = GridPackingEngine.totalRows(config.startTiles).coerceAtLeast(8)
-        val canvasHeight = step * baseRows + extraFolderHeight + 120.dp
+        val contentHeight = maxOf(maxHeight, topPad + step * baseRows + extraFolderHeight + 96.dp)
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(scrollState)
-                .padding(horizontal = horizontalPad, vertical = 12.dp)
         ) {
-            // Pure OLED black Start mask with exact tile windows punched out so
-            // wallpaper shines ONLY through tiles (authentic Windows 10 Mobile wallpaper blend!)
+            // Full-viewport OLED pure black mask with exact tile windows punched out via BlendMode.Clear
+            // so the wallpaper shines ONLY through tiles with zero outer edge leaks!
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(canvasHeight)
+                    .height(contentHeight)
                     .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
                     .drawBehind {
                         drawRect(Color.Black)
+                        val padXPx = horizontalPad.toPx()
+                        val padYPx = topPad.toPx()
                         val stepPx = step.toPx()
                         val cellPx = cellSize.toPx()
                         val gapPx = gap.toPx()
@@ -133,8 +159,8 @@ fun FluentStartScreen(
                         val cornerPx = theme.tileCornerRadiusDp.dp.toPx()
 
                         config.startTiles.forEach { tile ->
-                            val xPx = stepPx * tile.col
-                            val yPx = stepPx * tile.row + if (tile.row >= expandAfterRow) extraFolderPx else 0f
+                            val xPx = padXPx + stepPx * tile.col
+                            val yPx = padYPx + stepPx * tile.row + if (tile.row >= expandAfterRow) extraFolderPx else 0f
                             val wPx = cellPx * tile.colSpan + gapPx * (tile.colSpan - 1)
                             val hPx = cellPx * tile.rowSpan + gapPx * (tile.rowSpan - 1)
                             drawRoundRect(
@@ -147,9 +173,50 @@ fun FluentStartScreen(
                         }
                     }
             ) {
-                config.startTiles.forEachIndexed { index, tile ->
-                    val yOffset = step * tile.row + if (tile.row >= expandAfterRow) extraFolderHeight else 0.dp
-                    val xOffset = step * tile.col
+                // One-tap Import Square Home bar when still on starter grid
+                if (isStarterLayout) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = horizontalPad, vertical = 8.dp)
+                            .height(46.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(Color(0xFF111827))
+                            .border(1.dp, accent.copy(alpha = 0.65f), RoundedCornerShape(3.dp))
+                            .clickable { onImportSquareHomeZip() }
+                            .padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.UploadFile,
+                                contentDescription = null,
+                                tint = accent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Import Square Home Backup (.zip)",
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Default.Settings,
+                            contentDescription = "Settings",
+                            tint = Color.White.copy(alpha = 0.75f),
+                            modifier = Modifier
+                                .size(20.dp)
+                                .clickable { onOpenSettings() }
+                        )
+                    }
+                }
+
+                config.startTiles.forEach { tile ->
+                    val yOffset = topPad + step * tile.row + if (tile.row >= expandAfterRow) extraFolderHeight else 0.dp
+                    val xOffset = horizontalPad + step * tile.col
                     val tileW = cellSize * tile.colSpan + gap * (tile.colSpan - 1)
                     val tileH = cellSize * tile.rowSpan + gap * (tile.rowSpan - 1)
 
@@ -165,8 +232,9 @@ fun FluentStartScreen(
                             config = config,
                             installedApps = installedApps,
                             badgeCounts = badgeCounts,
+                            livePreviews = livePreviews,
                             resumeGeneration = resumeGeneration,
-                            cascadeIndex = index,
+                            launchSignal = launchSignal,
                             appRepository = appRepository,
                             widgetHostManager = widgetHostManager,
                             anchorView = anchorView,
@@ -178,16 +246,76 @@ fun FluentStartScreen(
                     }
                 }
 
-                // Windows 10 Mobile Inline Start Folder Drawer (slides grid open right beneath the tapped folder!)
+                // Authentic Windows 10 Mobile "All apps ->" + Settings footer below pinned tiles
+                val footerY = topPad + step * baseRows + extraFolderHeight + 16.dp
+                Row(
+                    modifier = Modifier
+                        .offset(x = horizontalPad, y = footerY)
+                        .width(usableWidth)
+                        .padding(horizontal = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .clickable { onOpenSettings() }
+                            .padding(vertical = 8.dp, horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Settings,
+                            contentDescription = "Settings",
+                            tint = Color.White.copy(alpha = 0.55f),
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Settings",
+                            color = Color.White.copy(alpha = 0.55f),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Light
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .clickable { onOpenAllApps() }
+                            .padding(vertical = 8.dp, horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "All apps",
+                            color = Color.White.copy(alpha = 0.9f),
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Light
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(CircleShape)
+                                .border(1.2.dp, Color.White.copy(alpha = 0.85f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                                contentDescription = "All apps",
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Windows 10 Mobile Inline Start Folder Drawer
                 if (expandedFolder != null) {
-                    val drawerY = step * expandAfterRow
+                    val drawerY = topPad + step * expandAfterRow
                     AnimatedVisibility(
                         visible = true,
-                        enter = expandVertically() + fadeIn(),
-                        exit = shrinkVertically() + fadeOut(),
+                        enter = expandVertically(tween(240, easing = FluentDecelerate)) + fadeIn(tween(180)),
+                        exit = shrinkVertically(tween(190, easing = FluentAccelerate)) + fadeOut(tween(140)),
                         modifier = Modifier
-                            .offset(y = drawerY)
-                            .fillMaxWidth()
+                            .offset(x = horizontalPad, y = drawerY)
+                            .width(usableWidth)
                     ) {
                         InlineFolderPanel(
                             folder = expandedFolder,
@@ -216,12 +344,13 @@ private fun RenderStartTile(
     config: LauncherConfig,
     installedApps: List<InstalledAppEntry>,
     badgeCounts: Map<String, Int>,
+    livePreviews: Map<String, LiveTilePreview>,
     resumeGeneration: Int,
-    cascadeIndex: Int,
+    launchSignal: Pair<Int, String>,
     appRepository: AppRepository,
     widgetHostManager: WidgetHostManager,
     anchorView: View,
-    onLaunchApp: (String?, android.graphics.Rect?, View?) -> Unit,
+    onLaunchApp: (String, String?, android.graphics.Rect?, View?) -> Unit,
     onToggleFolder: (String) -> Unit,
     onTileLongPress: (LauncherTile) -> Unit,
     onBindWidgetRequest: (String, String?, String) -> Unit
@@ -232,6 +361,7 @@ private fun RenderStartTile(
         TileKind.APP -> {
             val pkg = tile.componentName?.substringBefore('/')
             val badge = pkg?.let { badgeCounts[it] } ?: 0
+            val livePreview = if (theme.liveTileNotifications) pkg?.let { livePreviews[it] } else null
             val label = appRepository.resolveLabel(
                 tile.componentName,
                 tile.label,
@@ -245,13 +375,16 @@ private fun RenderStartTile(
 
             FluentTileSurface(
                 modifier = Modifier.fillMaxSize(),
+                tileId = tile.id,
+                rowIndex = tile.row,
                 cornerRadiusDp = theme.tileCornerRadiusDp,
                 scrimAlpha = theme.tileScrimAlpha,
                 showRevealBorder = theme.showRevealBorders,
                 customTint = customTint,
+                animationStyle = theme.animationStyle,
                 resumeGeneration = resumeGeneration,
-                cascadeIndex = cascadeIndex,
-                onTap = { bounds -> onLaunchApp(tile.componentName, bounds, anchorView) },
+                launchSignal = launchSignal,
+                onTap = { bounds -> onLaunchApp(tile.id, tile.componentName, bounds, anchorView) },
                 onLongPress = { onTileLongPress(tile) }
             ) {
                 TileAppContent(
@@ -259,6 +392,7 @@ private fun RenderStartTile(
                     label = label,
                     showLabel = tile.showLabel && tile.colSpan >= 2 && tile.rowSpan >= 2,
                     badgeCount = badge,
+                    livePreview = if (tile.colSpan >= 2 && tile.rowSpan >= 2) livePreview else null,
                     isLarge = tile.colSpan >= 4 && tile.rowSpan >= 4,
                     isCompact = tile.colSpan == 1 || tile.rowSpan == 1
                 )
@@ -275,12 +409,15 @@ private fun RenderStartTile(
             }
             FluentTileSurface(
                 modifier = Modifier.fillMaxSize(),
+                tileId = tile.id,
+                rowIndex = tile.row,
                 cornerRadiusDp = theme.tileCornerRadiusDp,
                 scrimAlpha = theme.tileScrimAlpha,
                 showRevealBorder = theme.showRevealBorders,
                 customTint = customTint,
+                animationStyle = theme.animationStyle,
                 resumeGeneration = resumeGeneration,
-                cascadeIndex = cascadeIndex,
+                launchSignal = launchSignal,
                 onTap = { onToggleFolder(tile.id) },
                 onLongPress = { onTileLongPress(tile) }
             ) {
@@ -294,7 +431,6 @@ private fun RenderStartTile(
                         isCompact = tile.colSpan == 1 || tile.rowSpan == 1
                     )
                 } else {
-                    // Windows 10 mini 2x2 mosaic preview inside folder tile
                     Box(modifier = Modifier.fillMaxSize().padding(8.dp)) {
                         Column(
                             modifier = Modifier.align(Alignment.Center),
@@ -334,8 +470,11 @@ private fun RenderStartTile(
         TileKind.WIDGET -> {
             WidgetTileCard(
                 parentTileId = tile.id,
+                rowIndex = tile.row,
                 widgetTile = tile,
                 theme = theme,
+                resumeGeneration = resumeGeneration,
+                launchSignal = launchSignal,
                 widgetHostManager = widgetHostManager,
                 onBindWidgetRequest = onBindWidgetRequest,
                 onLongPress = { onTileLongPress(tile) }
@@ -360,8 +499,11 @@ private fun RenderStartTile(
                     if (child.kind == TileKind.WIDGET) {
                         WidgetTileCard(
                             parentTileId = tile.id,
+                            rowIndex = tile.row,
                             widgetTile = child,
                             theme = theme,
+                            resumeGeneration = resumeGeneration,
+                            launchSignal = launchSignal,
                             widgetHostManager = widgetHostManager,
                             onBindWidgetRequest = onBindWidgetRequest,
                             onLongPress = { onTileLongPress(tile) }
@@ -381,12 +523,15 @@ private fun RenderStartTile(
                         }
                         FluentTileSurface(
                             modifier = Modifier.fillMaxSize(),
+                            tileId = tile.id,
+                            rowIndex = tile.row,
                             cornerRadiusDp = theme.tileCornerRadiusDp,
                             scrimAlpha = theme.tileScrimAlpha,
                             showRevealBorder = theme.showRevealBorders,
+                            animationStyle = theme.animationStyle,
                             resumeGeneration = resumeGeneration,
-                            cascadeIndex = cascadeIndex,
-                            onTap = { bounds -> onLaunchApp(child.componentName, bounds, anchorView) },
+                            launchSignal = launchSignal,
+                            onTap = { bounds -> onLaunchApp(tile.id, child.componentName, bounds, anchorView) },
                             onLongPress = { onTileLongPress(tile) }
                         ) {
                             TileAppContent(
@@ -401,7 +546,6 @@ private fun RenderStartTile(
                     }
                 }
 
-                // Subtle Fluent stack indicator dots at top-center
                 if (items.size > 1) {
                     Row(
                         modifier = Modifier
@@ -438,7 +582,7 @@ private fun InlineFolderPanel(
     gap: Dp,
     appRepository: AppRepository,
     anchorView: View,
-    onLaunchApp: (String?, android.graphics.Rect?, View?) -> Unit,
+    onLaunchApp: (String, String?, android.graphics.Rect?, View?) -> Unit,
     onClose: () -> Unit
 ) {
     val step = cellSize + gap
@@ -448,9 +592,9 @@ private fun InlineFolderPanel(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 4.dp)
-            .clip(RoundedCornerShape(4.dp))
-            .background(Color(0xE610141D))
-            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(4.dp))
+            .clip(RoundedCornerShape(3.dp))
+            .background(Color(0xEB0E1420))
+            .border(1.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(3.dp))
             .padding(8.dp)
     ) {
         Row(
@@ -490,7 +634,7 @@ private fun InlineFolderPanel(
                 .fillMaxWidth()
                 .height(step * rows)
         ) {
-            folder.folderChildren.forEachIndexed { idx, child ->
+            folder.folderChildren.forEach { child ->
                 val xOffset = step * child.col
                 val yOffset = step * child.row
                 val w = cellSize * child.colSpan + gap * (child.colSpan - 1)
@@ -515,11 +659,14 @@ private fun InlineFolderPanel(
                 ) {
                     FluentTileSurface(
                         modifier = Modifier.fillMaxSize(),
+                        tileId = child.id,
+                        rowIndex = child.row,
                         cornerRadiusDp = theme.tileCornerRadiusDp,
-                        scrimAlpha = 0.35f,
+                        scrimAlpha = 0.25f,
                         showRevealBorder = true,
+                        animationStyle = theme.animationStyle,
                         onTap = { bounds ->
-                            onLaunchApp(child.componentName, bounds, anchorView)
+                            onLaunchApp(child.id, child.componentName, bounds, anchorView)
                             onClose()
                         }
                     ) {
@@ -541,8 +688,11 @@ private fun InlineFolderPanel(
 @Composable
 private fun WidgetTileCard(
     parentTileId: String,
+    rowIndex: Int,
     widgetTile: LauncherTile,
     theme: FluentThemeConfig,
+    resumeGeneration: Int,
+    launchSignal: Pair<Int, String>,
     widgetHostManager: WidgetHostManager,
     onBindWidgetRequest: (String, String?, String) -> Unit,
     onLongPress: () -> Unit
@@ -557,7 +707,7 @@ private fun WidgetTileCard(
                 .clip(shape)
                 .border(
                     1.dp,
-                    if (theme.showRevealBorders) Color.White.copy(alpha = 0.14f) else Color.Transparent,
+                    if (theme.showRevealBorders) Color.White.copy(alpha = 0.16f) else Color.Transparent,
                     shape
                 )
         ) {
@@ -572,10 +722,15 @@ private fun WidgetTileCard(
     } else {
         FluentTileSurface(
             modifier = Modifier.fillMaxSize(),
+            tileId = parentTileId,
+            rowIndex = rowIndex,
             cornerRadiusDp = theme.tileCornerRadiusDp,
-            scrimAlpha = 0.48f,
+            scrimAlpha = 0.42f,
             showRevealBorder = true,
             customTint = Color(0xFF102A4C),
+            animationStyle = theme.animationStyle,
+            resumeGeneration = resumeGeneration,
+            launchSignal = launchSignal,
             onTap = {
                 widgetTile.widgetProvider?.let { provider ->
                     onBindWidgetRequest(parentTileId, if (isChild) widgetTile.id else null, provider)
@@ -608,13 +763,13 @@ private fun WidgetTileCard(
                     Icon(
                         imageVector = Icons.Default.Add,
                         contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.75f),
+                        tint = Color.White.copy(alpha = 0.78f),
                         modifier = Modifier.size(13.dp)
                     )
                     Spacer(Modifier.width(2.dp))
                     Text(
                         text = "Tap to bind widget",
-                        color = Color.White.copy(alpha = 0.75f),
+                        color = Color.White.copy(alpha = 0.78f),
                         fontSize = 11.sp
                     )
                 }
@@ -629,53 +784,116 @@ private fun TileAppContent(
     label: String,
     showLabel: Boolean,
     badgeCount: Int,
+    livePreview: LiveTilePreview? = null,
     isLarge: Boolean,
     isCompact: Boolean
 ) {
-    Box(modifier = Modifier.fillMaxSize().padding(if (isCompact) 6.dp else 10.dp)) {
-        val iconSize = when {
-            isLarge -> 76.dp
-            isCompact -> 26.dp
-            else -> 46.dp
-        }
-        if (iconBmp != null) {
-            Image(
-                bitmap = iconBmp,
-                contentDescription = label,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .size(iconSize)
-                    .align(Alignment.Center)
-                    .offset(y = if (showLabel) (-6).dp else 0.dp)
-            )
+    // Windows 10 Live Tile alternation: gently cycles between icon and live notification snippet
+    val hasLiveSnippet = livePreview != null && (!livePreview.title.isNullOrBlank() || !livePreview.text.isNullOrBlank())
+    var showingSnippet by remember(hasLiveSnippet) { mutableStateOf(false) }
+    LaunchedEffect(hasLiveSnippet) {
+        if (!hasLiveSnippet) {
+            showingSnippet = false
         } else {
-            Box(
+            while (true) {
+                delay(4200)
+                showingSnippet = !showingSnippet
+            }
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize().padding(if (isCompact) 6.dp else 10.dp)) {
+        if (showingSnippet && livePreview != null) {
+            // Authentic Windows 10 Live Tile notification face
+            Column(
                 modifier = Modifier
-                    .size(iconSize)
-                    .align(Alignment.Center)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color.White.copy(alpha = 0.14f)),
-                contentAlignment = Alignment.Center
+                    .fillMaxSize()
+                    .padding(bottom = if (showLabel) 18.dp else 0.dp),
+                verticalArrangement = Arrangement.Top
             ) {
-                Text(
-                    text = label.take(1).uppercase(),
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = if (isCompact) 12.sp else 18.sp
+                livePreview.title?.let { t ->
+                    Text(
+                        text = t,
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = TextStyle(shadow = Shadow(Color.Black.copy(alpha = 0.85f), Offset(0f, 1f), 4f))
+                    )
+                }
+                livePreview.text?.let { body ->
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = body,
+                        color = Color.White.copy(alpha = 0.88f),
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                        maxLines = if (isLarge) 5 else 3,
+                        overflow = TextOverflow.Ellipsis,
+                        style = TextStyle(shadow = Shadow(Color.Black.copy(alpha = 0.85f), Offset(0f, 1f), 4f))
+                    )
+                }
+            }
+        } else {
+            val iconSize = when {
+                isLarge -> 84.dp
+                isCompact -> 28.dp
+                else -> 52.dp
+            }
+            if (iconBmp != null) {
+                Image(
+                    bitmap = iconBmp,
+                    contentDescription = label,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .size(iconSize)
+                        .align(Alignment.Center)
+                        .offset(y = if (showLabel) (-7).dp else 0.dp)
                 )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(iconSize)
+                        .align(Alignment.Center)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color.White.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = label.take(1).uppercase(),
+                        color = Color.White,
+                        fontWeight = FontWeight.Light,
+                        fontSize = if (isCompact) 13.sp else 20.sp
+                    )
+                }
             }
         }
 
         if (showLabel && label.isNotBlank()) {
-            TileLabelText(
-                text = label,
+            Row(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-            )
-        }
-
-        if (badgeCount > 0) {
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Bottom
+            ) {
+                TileLabelText(
+                    text = label,
+                    modifier = Modifier.weight(1f)
+                )
+                if (badgeCount > 0) {
+                    Text(
+                        text = if (badgeCount > 99) "99+" else badgeCount.toString(),
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = TextStyle(shadow = Shadow(Color.Black.copy(alpha = 0.9f), Offset(0f, 1f), 4f)),
+                        modifier = Modifier.padding(start = 6.dp)
+                    )
+                }
+            }
+        } else if (badgeCount > 0) {
             BadgePill(
                 count = badgeCount,
                 modifier = Modifier.align(Alignment.TopEnd)
@@ -710,16 +928,16 @@ private fun TileLabelText(
     Text(
         text = text,
         color = Color.White,
-        fontSize = 12.sp,
-        fontWeight = FontWeight.Medium,
-        textAlign = TextAlign.Center,
+        fontSize = 11.5.sp,
+        fontWeight = FontWeight.Normal,
+        textAlign = TextAlign.Start,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
         style = TextStyle(
             shadow = Shadow(
-                color = Color.Black.copy(alpha = 0.85f),
+                color = Color.Black.copy(alpha = 0.92f),
                 offset = Offset(0f, 1.5f),
-                blurRadius = 4f
+                blurRadius = 5f
             )
         ),
         modifier = modifier
