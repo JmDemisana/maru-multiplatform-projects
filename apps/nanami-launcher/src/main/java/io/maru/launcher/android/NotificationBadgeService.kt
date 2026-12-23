@@ -1,0 +1,56 @@
+package io.maru.launcher.android
+
+import android.app.Notification
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/**
+ * Ultra-lightweight NotificationListenerService for Windows 10 Fluent tile unread badges.
+ */
+class NotificationBadgeService : NotificationListenerService() {
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        _isConnected.value = true
+        refreshCounts()
+    }
+
+    override fun onListenerDisconnected() {
+        super.onListenerDisconnected()
+        _isConnected.value = false
+        _badgeCounts.value = emptyMap()
+    }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        refreshCounts()
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        refreshCounts()
+    }
+
+    private fun refreshCounts() {
+        val active = runCatching { activeNotifications }.getOrNull() ?: return
+        val counts = mutableMapOf<String, Int>()
+        for (sbn in active) {
+            val n = sbn.notification ?: continue
+            // Skip ongoing foreground services and group summary headers
+            if ((n.flags and Notification.FLAG_ONGOING_EVENT) != 0) continue
+            if ((n.flags and Notification.FLAG_GROUP_SUMMARY) != 0) continue
+            val pkg = sbn.packageName ?: continue
+            counts[pkg] = (counts[pkg] ?: 0) + 1
+        }
+        _badgeCounts.value = counts
+    }
+
+    companion object {
+        private val _badgeCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
+        val badgeCounts: StateFlow<Map<String, Int>> = _badgeCounts.asStateFlow()
+
+        private val _isConnected = MutableStateFlow(false)
+        val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+    }
+}

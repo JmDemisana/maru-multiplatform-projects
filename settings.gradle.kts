@@ -41,6 +41,7 @@ includeIfPresent(":apps:maru-adbhost")
 includeIfPresent(":apps:maru-study")
 includeIfPresent(":apps:maru-cam")
 includeIfPresent(":apps:dito-wireless")
+includeIfPresent(":apps:nanami-launcher")
 
 
 // Shared libraries

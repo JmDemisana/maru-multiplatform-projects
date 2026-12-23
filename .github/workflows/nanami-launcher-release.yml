@@ -1,0 +1,109 @@
+name: Nanami Launcher Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/nanami-launcher/**"
+      - ".github/workflows/nanami-launcher-release.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: gradle
+
+      - name: Prepare Android SDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || find "$SDK" -name sdkmanager -type f | head -n 1)"
+          yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK" "platforms;android-36" "build-tools;36.1.0" > /dev/null
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+      - name: Resolve version
+        run: |
+          VERSION_NAME="${GITHUB_REF_NAME#nanami-launcher-v}"
+          if [ "$VERSION_NAME" = "main" ] || [ -z "$VERSION_NAME" ]; then
+            VERSION_NAME="1.0.0-${GITHUB_RUN_NUMBER}"
+          fi
+          echo "NANAMI_LAUNCHER_VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "NANAMI_LAUNCHER_VERSION_CODE=${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+          echo "Building Nanami Launcher $VERSION_NAME (code ${GITHUB_RUN_NUMBER})"
+
+      - name: Prepare signing key
+        env:
+          NANAMI_LAUNCHER_KEYSTORE_B64: ${{ secrets.NANAMI_LAUNCHER_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          mkdir -p apps/nanami-launcher/keystore
+          KEYSTORE=apps/nanami-launcher/keystore/nanami-launcher-release.jks
+          if [ -n "${NANAMI_LAUNCHER_KEYSTORE_B64:-}" ]; then
+            printf '%s' "$NANAMI_LAUNCHER_KEYSTORE_B64" | base64 --decode > "$KEYSTORE"
+          else
+            echo "::warning::NANAMI_LAUNCHER_KEYSTORE_B64 not set; generating fallback release keystore."
+            keytool -genkeypair -v -keystore "$KEYSTORE" -storepass nanami-launcher-release \
+              -keypass nanami-launcher-release -alias nanami-launcher \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Nanami Launcher, OU=Maru, O=Maru, C=PH"
+          fi
+          cat > apps/nanami-launcher/keystore.properties <<'EOF'
+          storeFile=keystore/nanami-launcher-release.jks
+          storePassword=nanami-launcher-release
+          keyAlias=nanami-launcher
+          keyPassword=nanami-launcher-release
+          EOF
+
+      - name: Run unit tests and build release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :apps:nanami-launcher:testDebugUnitTest :apps:nanami-launcher:assembleRelease --console=plain
+
+      - name: Verify signature
+        run: |
+          APK="apps/nanami-launcher/build/outputs/apk/release/nanami-launcher-release.apk"
+          test -f "$APK"
+          APKSIGNER=$(find "${ANDROID_HOME}/build-tools" -name apksigner -type f | sort | tail -n 1)
+          "$APKSIGNER" verify --print-certs "$APK"
+
+      - name: Stage APK
+        run: |
+          mkdir -p out
+          cp apps/nanami-launcher/build/outputs/apk/release/nanami-launcher-release.apk \
+             "out/nanami-launcher-${NANAMI_LAUNCHER_VERSION_NAME}.apk"
+          cp apps/nanami-launcher/build/outputs/apk/release/nanami-launcher-release.apk \
+             "out/nanami-launcher-latest.apk"
+          ls -lh out
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nanami-launcher-${{ env.NANAMI_LAUNCHER_VERSION_NAME }}
+          path: out/*.apk
+
+      - name: Update rolling nanami-launcher-latest release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: nanami-launcher-latest
+          name: Nanami Launcher Latest
+          make_latest: "false"
+          files: out/*.apk
+          body: |
+            Nanami Launcher (Windows 10 Fluent Start for Android, KMP shared core).
+            Currently ${{ env.NANAMI_LAUNCHER_VERSION_NAME }}.
