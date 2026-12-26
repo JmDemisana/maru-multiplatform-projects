@@ -35,7 +35,9 @@ data class MoviesDesktopReleaseCheck(
     val version: String,
     val downloadUrl: String?,
     val expectedSha256: String?,
-    val notes: String?
+    val notes: String?,
+    val versionCode: Long = 0L,
+    val exeSize: Long = 0L
 )
 
 object MoviesDesktopUpdater {
@@ -43,6 +45,7 @@ object MoviesDesktopUpdater {
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
+        .followRedirects(true)
         .build()
 
     internal fun compareSemver(a: String, b: String): Int {
@@ -70,60 +73,59 @@ object MoviesDesktopUpdater {
         return 0
     }
 
+    internal fun isNewerRelease(
+        remoteVersion: String,
+        remoteVersionCode: Long,
+        currentVersion: String,
+        currentVersionCode: Long
+    ): Boolean {
+        if (remoteVersionCode > 0L && currentVersionCode > 0L) {
+            return remoteVersionCode > currentVersionCode
+        }
+        return remoteVersion.isNotBlank() && compareSemver(remoteVersion, currentVersion) > 0
+    }
+
     suspend fun checkForUpdate(
         currentVersion: String,
-        rotatorChannel: Boolean
+        rotatorChannel: Boolean,
+        currentVersionCode: Long = 0L
     ): MoviesDesktopReleaseCheck = withContext(Dispatchers.IO) {
         val tag = if (rotatorChannel) "nanami-movies-desktop-rotator" else "nanami-movies-desktop-latest"
-        val req = Request.Builder()
-            .url("https://api.github.com/repos/$REPO/releases/tags/$tag")
-            .header("Accept", "application/vnd.github+json")
+        val exeAsset = if (rotatorChannel) "NanamiMovies-rotator-x64-setup.exe" else "NanamiMovies-latest-x64-setup.exe"
+        val updateJsonUrl = "https://github.com/$REPO/releases/download/$tag/update.json"
+        val exeUrl = "https://github.com/$REPO/releases/download/$tag/$exeAsset"
+
+        val metaReq = Request.Builder()
+            .url(updateJsonUrl)
+            .header("Accept", "application/json")
             .header("User-Agent", "NanamiMoviesDesktop/$currentVersion")
             .build()
-        val body = client.newCall(req).readResponse { resp ->
+        val metaRaw = client.newCall(metaReq).readResponse { resp ->
             if (!resp.isSuccessful) error("Release check returned HTTP ${resp.code}")
             resp.body?.string().orEmpty()
         }
-        val json = JSONObject(body)
-        val assets = json.optJSONArray("assets") ?: JSONArray()
-        var exeUrl: String? = null
-        var updateJsonUrl: String? = null
-        for (i in 0 until assets.length()) {
-            val a = assets.optJSONObject(i) ?: continue
-            val name = a.optString("name", "")
-            val url = a.optString("browser_download_url", "")
-            if (name.endsWith("-setup.exe", ignoreCase = true) || name.endsWith(".exe", ignoreCase = true)) {
-                exeUrl = url
-            } else if (name.equals("update.json", ignoreCase = true)) {
-                updateJsonUrl = url
-            }
-        }
-        var remoteVersion = json.optString("name", "").substringAfter('(').substringBefore(')').trim()
-        var expectedSha: String? = null
-        if (!updateJsonUrl.isNullOrBlank()) {
-            runCatching {
-                val metaRaw = client.newCall(
-                    Request.Builder().url(updateJsonUrl).header("User-Agent", "NanamiMoviesDesktop/$currentVersion").build()
-                ).readResponse { if (it.isSuccessful) it.body?.string() else null }
-                if (!metaRaw.isNullOrBlank()) {
-                    val meta = JSONObject(metaRaw)
-                    meta.optString("version", "").takeIf { it.isNotBlank() }?.let { remoteVersion = it }
-                    meta.optString("sha256", "").takeIf { it.length == 64 }?.let { expectedSha = it.lowercase() }
-                }
-            }
-        }
-        val newer = if (rotatorChannel) {
-            remoteVersion.isNotBlank() && remoteVersion != currentVersion
-        } else {
-            remoteVersion.isNotBlank() && compareSemver(remoteVersion, currentVersion) > 0
-        }
+        val meta = JSONObject(metaRaw)
+        val remoteVersion = meta.optString("version", "").trim()
+        val remoteCode = meta.optLong("versionCode", 0L)
+        val exeSize = meta.optLong("exeSize", 0L)
+        val expectedSha = meta.optString("sha256", "").trim().lowercase()
+            .takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+
+        val newer = isNewerRelease(
+            remoteVersion = remoteVersion,
+            remoteVersionCode = remoteCode,
+            currentVersion = currentVersion,
+            currentVersionCode = currentVersionCode
+        )
         MoviesDesktopReleaseCheck(
-            available = newer && !exeUrl.isNullOrBlank(),
+            available = newer && expectedSha != null,
             tag = tag,
             version = remoteVersion.ifBlank { tag },
             downloadUrl = exeUrl,
             expectedSha256 = expectedSha,
-            notes = json.optString("body", "").takeIf { it.isNotBlank() }
+            notes = meta.optString("displayLabel", "").takeIf { it.isNotBlank() },
+            versionCode = remoteCode,
+            exeSize = exeSize
         )
     }
 
@@ -132,6 +134,9 @@ object MoviesDesktopUpdater {
         expectedSha256: String?,
         onProgress: (Int, String) -> Unit
     ): Boolean = withContext(Dispatchers.IO) {
+        val verifiedSha = expectedSha256?.trim()?.lowercase()
+            ?.takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+            ?: error("Missing SHA-256 verification checksum for installer.")
         val tempDir = File(System.getProperty("java.io.tmpdir"), "NanamiMoviesUpdate").also { it.mkdirs() }
         val installer = File(tempDir, "NanamiMovies-update-setup.exe")
         onProgress(5, "Downloading installer...")
@@ -159,7 +164,7 @@ object MoviesDesktopUpdater {
                 }
             }
             val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-            if (!expectedSha256.isNullOrBlank() && !actualSha.equals(expectedSha256, ignoreCase = true)) {
+            if (!actualSha.equals(verifiedSha, ignoreCase = true)) {
                 installer.delete()
                 error("Installer SHA-256 verification failed.")
             }

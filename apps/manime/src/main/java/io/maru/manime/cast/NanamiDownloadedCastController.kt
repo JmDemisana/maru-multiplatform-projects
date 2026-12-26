@@ -345,6 +345,9 @@ internal class NanamiDownloadedCastController(
             mediaRouter?.removeCallback(routerCallback)
             castManager?.removeSessionManagerListener(sessionListener, CastSession::class.java)
         }
+        detachVolumeListener()
+        cleanupCastResources()
+        scope.cancel()
     }
 
     fun requestCast(media: DownloadedCastMedia) {

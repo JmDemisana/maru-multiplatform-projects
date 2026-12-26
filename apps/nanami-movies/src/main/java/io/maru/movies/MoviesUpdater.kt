@@ -33,7 +33,7 @@ internal data class MoviesUpdate(
 )
 
 internal object MoviesUpdater {
-    private const val REPO = "JmDemisana/maru-android-projects"
+    private const val REPO = "JmDemisana/maru-multiplatform-projects"
     private const val ROTATOR_TAG = "nanami-movies-rotator"
     private const val ROTATOR_APK = "nanami-movies-rotator.apk"
     private const val LATEST_TAG = "nanami-movies-latest"

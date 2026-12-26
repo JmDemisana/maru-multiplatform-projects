@@ -17,6 +17,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -249,6 +251,7 @@ object TorrentStreamService {
     private var localServerPort: Int = 0
 
     private val offlineJobs = ConcurrentHashMap<Pair<Int, Int>, Job>()
+    private val offlineDownloadSemaphore = Semaphore(2)
     private val userPausedKeys = ConcurrentHashMap.newKeySet<Pair<Int, Int>>()
     private val savedBatchRequests = ConcurrentHashMap<Pair<Int, Int>, OfflineBatchRequest>()
     private var reconnectJob: Job? = null
@@ -314,8 +317,17 @@ object TorrentStreamService {
     }
 
     suspend fun loadOfflineVault(context: Context) = withContext(Dispatchers.IO) {
-        OfflineVault.load(context)
-        ensureReconnectWatcher(context.applicationContext)
+        val appCtx = context.applicationContext
+        OfflineVault.load(appCtx)
+        runCatching {
+            val activeId = activeSession.get()?.id
+            val liveRoot = File(appCtx.cacheDir, "live_stream_cache")
+            liveRoot.listFiles()?.forEach { child ->
+                if (child.name != activeId) runCatching { child.deleteRecursively() }
+            }
+            OfflineVault.sweepOrphanedTempDirs(appCtx, offlineJobs.keys.toSet())
+        }
+        ensureReconnectWatcher(appCtx)
     }
 
     internal fun checkNetworkPolicy(context: Context, allowCellular: Boolean): DownloadNetworkPolicyResult =
@@ -669,29 +681,33 @@ object TorrentStreamService {
         offlineJobs[key]?.cancel()
         offlineJobs[key] = scope.launch {
             try {
-                val isAdult = isExplicitAdultAnime(req.anime.isAdult, req.anime.genres)
-                val ranked = CrunchyrollStreamEngine.resolveRankedStreams(
-                    anilistId = req.anime.mediaId,
-                    animeTitle = req.anime.title,
-                    episodeNum = req.episodeNum,
-                    preferredAudio = req.preferredAudio,
-                    preferredQuality = req.preferredQuality,
-                    isMovie = req.anime.format.equals("MOVIE", true),
-                    altTitles = req.anime.candidateTitlesForStream,
-                    isStandalone = req.anime.format.equals("MOVIE", true) || req.anime.episodes == 1,
-                    isAdult = req.anime.isAdult,
-                    genres = req.anime.genres
-                )
-                val candidates = selectDownloadCandidates(ranked, req.preferredAudio, requireVerifiedAdultEpisode = isAdult)
-                if (candidates.isEmpty()) error("No downloadable source found for Episode ${req.episodeNum}")
-                val updated = initial.copy(
-                    retryCandidatesJson = encodeOfflineCandidates(candidates),
-                    audioType = candidates.first().audioType,
-                    quality = candidates.first().quality,
-                    verifiedAdultEpisode = candidates.first().verifiedAdultEpisode
-                )
-                OfflineVault.update(context, updated, forcePersistQueue = true)
-                executeCandidates(context, updated, candidates)
+                offlineDownloadSemaphore.withPermit {
+                    currentCoroutineContext().ensureActive()
+                    val isAdult = isExplicitAdultAnime(req.anime.isAdult, req.anime.genres)
+                    val ranked = CrunchyrollStreamEngine.resolveRankedStreams(
+                        anilistId = req.anime.mediaId,
+                        animeTitle = req.anime.title,
+                        episodeNum = req.episodeNum,
+                        preferredAudio = req.preferredAudio,
+                        preferredQuality = req.preferredQuality,
+                        isMovie = req.anime.format.equals("MOVIE", true),
+                        altTitles = req.anime.candidateTitlesForStream,
+                        isStandalone = req.anime.format.equals("MOVIE", true) || req.anime.episodes == 1,
+                        isAdult = req.anime.isAdult,
+                        genres = req.anime.genres,
+                        isMusicOrConcert = req.anime.isMusicOrConcert
+                    )
+                    val candidates = selectDownloadCandidates(ranked, req.preferredAudio, requireVerifiedAdultEpisode = isAdult)
+                    if (candidates.isEmpty()) error("No downloadable source found for Episode ${req.episodeNum}")
+                    val updated = initial.copy(
+                        retryCandidatesJson = encodeOfflineCandidates(candidates),
+                        audioType = candidates.first().audioType,
+                        quality = candidates.first().quality,
+                        verifiedAdultEpisode = candidates.first().verifiedAdultEpisode
+                    )
+                    OfflineVault.update(context, updated, forcePersistQueue = true)
+                    executeCandidates(context, updated, candidates)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: IOException) {
@@ -709,7 +725,10 @@ object TorrentStreamService {
         offlineJobs[key]?.cancel()
         offlineJobs[key] = scope.launch {
             try {
-                executeCandidates(context, initial, candidates)
+                offlineDownloadSemaphore.withPermit {
+                    currentCoroutineContext().ensureActive()
+                    executeCandidates(context, initial, candidates)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: IOException) {
@@ -728,7 +747,7 @@ object TorrentStreamService {
         candidates: List<OfflineDownloadCandidate>
     ) {
         var lastErr: Throwable? = null
-        for (cand in candidates) {
+        for ((candIdx, cand) in candidates.withIndex()) {
             currentCoroutineContext().ensureActive()
             try {
                 val targetFile = OfflineVault.episodeFile(context, initial.mediaId, initial.episodeNumber)
@@ -736,10 +755,30 @@ object TorrentStreamService {
                 if (cand.isTorrent) {
                     downloadTorrentToVault(context, initial, cand, targetFile)
                 } else {
-                    downloadDirectHttpToVault(context, initial, cand, targetFile)
+                    downloadDirectHttpToVault(context, initial, cand, candIdx, targetFile)
                 }
                 if (cand.subtitles.isNotEmpty()) {
                     NanamiCastSubtitleHelper.saveDownloadedSubtitles(targetFile, cand.subtitles)
+                } else {
+                    runCatching {
+                        val snap = OfflineVault.getSeriesMetadata(context, initial.mediaId)?.media
+                        val isAdult = initial.isAdultContent ?: snap?.let { isExplicitAdultAnime(it.isAdult, it.genres) } ?: false
+                        val extSubs = CrunchyrollStreamEngine.fetchOpenSubtitles(
+                            anilistId = initial.mediaId,
+                            animeTitle = snap?.title ?: initial.animeTitle,
+                            episodeNum = initial.episodeNumber,
+                            isMovie = snap?.format.equals("MOVIE", true),
+                            candidateTitles = snap?.candidateTitlesForStream ?: listOf(initial.animeTitle),
+                            isAdult = isAdult
+                        )
+                        val best = extSubs.firstOrNull()
+                        if (best != null) {
+                            NanamiCastSubtitleHelper.saveDownloadedSubtitles(
+                                targetFile,
+                                listOf(SubtitleTrack(url = best.url, language = best.langCode, isDefault = true))
+                            )
+                        }
+                    }
                 }
                 OfflineVault.update(
                     context,
@@ -776,10 +815,11 @@ object TorrentStreamService {
         context: Context,
         entry: OfflineEpisodeEntry,
         cand: OfflineDownloadCandidate,
+        candIdx: Int,
         targetFile: File
     ) {
         val stagingDir = OfflineVault.stagingDirectory(context, entry.mediaId, entry.episodeNumber)
-        val partFile = File(stagingDir, "direct.part")
+        val partFile = File(stagingDir, "direct_${candIdx}_${cand.url.hashCode().toUInt().toString(16)}.part")
         val existing = if (partFile.isFile) partFile.length() else 0L
 
         val req = Request.Builder()
@@ -791,12 +831,20 @@ object TorrentStreamService {
             }
             .build()
 
+        var expectedTotal = 0L
+        var finalWritten = 0L
         httpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful && resp.code != 206) throw IOException("HTTP ${resp.code}")
+            val contentType = resp.header("Content-Type").orEmpty().lowercase()
+            if (contentType.startsWith("text/") || contentType.contains("html") || contentType.contains("json") || contentType.contains("xml")) {
+                runCatching { partFile.delete() }
+                throw IOException("Source returned non-video response ($contentType)")
+            }
             val body = resp.body ?: throw IOException("Empty download response")
             val isResume = resp.code == 206 && existing > 0L
             val contentLen = body.contentLength()
             val total = if (contentLen > 0L) (if (isResume) existing + contentLen else contentLen) else 0L
+            expectedTotal = total
             var written = if (isResume) existing else 0L
             var bytesTick = 0L
             var tickAt = System.currentTimeMillis()
@@ -835,6 +883,11 @@ object TorrentStreamService {
                     }
                 }
             }
+            finalWritten = written
+        }
+        if (finalWritten < 64L * 1024L || (expectedTotal > 0L && finalWritten < expectedTotal)) {
+            if (finalWritten < 64L * 1024L) runCatching { partFile.delete() }
+            throw IOException("Incomplete download ($finalWritten / $expectedTotal bytes)")
         }
         Files.move(partFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
         OfflineVault.deleteStagingDirectory(context, entry.mediaId, entry.episodeNumber)
@@ -850,6 +903,7 @@ object TorrentStreamService {
         ensureLibTorrentLoaded(context)
         val session = SessionManager()
         session.start()
+        var sessionStopped = false
         try {
             val limit = runCatching { MAnimePrefs(context).torrentMaxSpeed.first() }.getOrDefault(0)
             if (limit > 0) {
@@ -862,6 +916,9 @@ object TorrentStreamService {
             val relPath = files.filePath(targetIdx)
             val expectedBytes = files.fileSize(targetIdx)
             val staged = File(workDir, relPath)
+            require(staged.canonicalPath.startsWith(workDir.canonicalPath + File.separator)) {
+                "Unsafe torrent output path"
+            }
             selectLiveFile(handle, tInfo.numFiles(), targetIdx)
             handle.unsetFlags(TorrentFlags.UPLOAD_MODE)
 
@@ -897,10 +954,17 @@ object TorrentStreamService {
                 )
                 delay(650)
             }
+            // Stop libtorrent BEFORE moving on Windows so native file handles are released!
+            runCatching { session.stop() }
+            sessionStopped = true
+            delay(150)
+            if (!staged.isFile || staged.length() < 64L * 1024L) {
+                throw IOException("Downloaded video file missing or empty")
+            }
             Files.move(staged.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
             OfflineVault.deleteStagingDirectory(context, entry.mediaId, entry.episodeNumber)
         } finally {
-            runCatching { session.stop() }
+            if (!sessionStopped) runCatching { session.stop() }
         }
     }
 

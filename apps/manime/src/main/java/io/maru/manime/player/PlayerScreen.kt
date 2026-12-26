@@ -116,6 +116,7 @@ import io.maru.manime.extensions.PlaybackSourcePreference
 import io.maru.manime.extensions.StreamLink
 import io.maru.manime.extensions.StreamMatchUnverifiedException
 import io.maru.manime.extensions.StreamSearchIncompleteException
+import io.maru.manime.extensions.StremioAddonClient
 import io.maru.manime.extensions.SubtitleTrack
 import io.maru.manime.extensions.playbackIdentity
 import io.maru.manime.extensions.sourceFamilyLabel
@@ -308,6 +309,8 @@ private fun EpisodePlayerScreen(
     var playbackTracks by remember { mutableStateOf(Tracks.EMPTY) }
     var autoAppliedAudioAttempt by remember { mutableIntStateOf(-1) }
     var autoAppliedAdultSubAttempt by remember { mutableIntStateOf(-1) }
+    var autoAppliedAdultSubFailed by remember(media.mediaId, episodeNum) { mutableStateOf(false) }
+    var pausedStreamForDownloadInstead by remember(media.mediaId, episodeNum) { mutableStateOf(false) }
     var sourceHeaders by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var sourceSubtitles by remember { mutableStateOf<List<SubtitleTrack>>(emptyList()) }
     var currentLoadedUri by remember { mutableStateOf<Uri?>(null) }
@@ -579,7 +582,10 @@ private fun EpisodePlayerScreen(
         if (subConfigs.isNotEmpty()) builder.setSubtitleConfigurations(subConfigs)
         val dataSource = DefaultDataSource.Factory(
             context,
-            DefaultHttpDataSource.Factory().setReadTimeoutMs(STREAM_READ_TIMEOUT_MS)
+            DefaultHttpDataSource.Factory()
+                .setReadTimeoutMs(STREAM_READ_TIMEOUT_MS)
+                .setAllowCrossProtocolRedirects(true)
+                .setUserAgent(StremioAddonClient.BROWSER_UA)
         )
         val headers = sourceHeaders
         val sourceFactory = if (headers.isEmpty()) dataSource else ResolvingDataSource.Factory(dataSource) { request ->
@@ -648,7 +654,8 @@ private fun EpisodePlayerScreen(
         }
     }
 
-    LaunchedEffect(media.mediaId, episodeNum) {
+    LaunchedEffect(media.mediaId, episodeNum, offlineOnly) {
+        if (offlineOnly || !TorrentStreamService.hasActiveInternetConnection(context)) return@LaunchedEffect
         if (media.genres.isEmpty() && media.tags.isEmpty()) {
             launch {
                 runCatching {
@@ -665,8 +672,7 @@ private fun EpisodePlayerScreen(
                 dubScheduleInfo = info
             }
         }
-        // Fetch AniSkip & OpenSubtitles even on offline downloads whenever online (non-blocking)
-        if (!TorrentStreamService.hasActiveInternetConnection(context)) return@LaunchedEffect
+        // Fetch AniSkip & OpenSubtitles when online (non-blocking)
         launch {
             try {
                 val mappings = CrunchyrollStreamEngine.getAnimeMappings(
@@ -743,6 +749,10 @@ private fun EpisodePlayerScreen(
         waitingForAlternative = null
         activeQuality = chosen.quality
         resolveError = null
+        pausedStreamForDownloadInstead = false
+        initialLoadStartedAt = SystemClock.elapsedRealtime()
+        recentStallTimestamps.clear()
+        slowBufferMessage = null
         resetPlayback(stopPreviousTorrent = !chosen.isTorrent)
         sourceHeaders = if (chosen.isTorrent) emptyMap() else chosen.headers
         sourceSubtitles = chosen.subtitles
@@ -794,8 +804,8 @@ private fun EpisodePlayerScreen(
         AdultStreamFallback.supports(media.mediaId, episodeNum, media.candidateTitlesForStream)
 
     // Auto-attach standalone English subtitles (e.g., Hstream .ass/.vtt) when playing an unsubbed adult torrent/offline file
-    LaunchedEffect(isExplicitAdult, hasRenderedFrame, playbackTracks, openSubtitlesList, selectedStream, isOfflinePlayback) {
-        if (!isExplicitAdult || !hasRenderedFrame || selectedOpenSub != null || subtitlesEnabled == false) return@LaunchedEffect
+    LaunchedEffect(isExplicitAdult, hasRenderedFrame, playbackTracks, openSubtitlesList, selectedStream, isOfflinePlayback, autoAppliedAdultSubFailed) {
+        if (!isExplicitAdult || !hasRenderedFrame || selectedOpenSub != null || subtitlesEnabled == false || autoAppliedAdultSubFailed) return@LaunchedEffect
         if (autoAppliedAdultSubAttempt == playbackAttempt) return@LaunchedEffect
         if (sourceSubtitles.isNotEmpty()) return@LaunchedEffect
         if (!isOfflinePlayback && selectedStream?.isTorrent != true) return@LaunchedEffect
@@ -1015,9 +1025,9 @@ private fun EpisodePlayerScreen(
 
     val hasFallback = canTryAdultFallback || rankedStreams.any { it.playbackIdentity !in attemptedSources }
     val torrentReady = torrentConnection?.isReady == true
-    LaunchedEffect(playbackAttempt, hasRenderedFrame, hasFallback, torrentReady) {
+    LaunchedEffect(playbackAttempt, hasRenderedFrame, hasFallback, torrentReady, pausedStreamForDownloadInstead) {
         val source = selectedStream ?: return@LaunchedEffect
-        if (hasRenderedFrame || resolveError != null || waitingForAlternative != null) {
+        if (hasRenderedFrame || resolveError != null || waitingForAlternative != null || pausedStreamForDownloadInstead) {
             return@LaunchedEffect
         }
         val timeoutMs = when {
@@ -1028,7 +1038,7 @@ private fun EpisodePlayerScreen(
         }
         val attempt = playbackAttempt
         delay(timeoutMs)
-        if (attempt == playbackAttempt && !hasRenderedFrame && resolveError == null && waitingForAlternative == null) {
+        if (attempt == playbackAttempt && !hasRenderedFrame && resolveError == null && waitingForAlternative == null && !pausedStreamForDownloadInstead) {
             handlePlaybackFailure("This source took too long to start.")
         }
     }
@@ -1101,7 +1111,16 @@ private fun EpisodePlayerScreen(
             playbackTracks = tracks
             if (findAudioTrack(tracks, "DUB") != null) detectedDualOrDubInStreams = true
 
-            // Keep SUB/DUB badge accurate when user selects an audio track inside a dual-audio MKV
+            // First ensure Dual-Audio MKVs honor the chosen SUB/DUB mode BEFORE syncing activeAudioMode from container defaults!
+            if (autoAppliedAudioAttempt != playbackAttempt && tracks.groups.any { it.type == C.TRACK_TYPE_AUDIO }) {
+                val desiredAudio = selectedStream?.audioType?.takeIf { it == "SUB" || it == "DUB" } ?: activeAudioMode
+                autoAppliedAudioAttempt = playbackAttempt
+                if (applyPreferredAudioTrack(exoPlayer, desiredAudio)) {
+                    return
+                }
+            }
+
+            // Keep SUB/DUB badge accurate when user manually selects an audio track inside a dual-audio MKV
             for (group in tracks.groups) {
                 if (group.type != C.TRACK_TYPE_AUDIO) continue
                 for (i in 0 until group.length) {
@@ -1113,14 +1132,6 @@ private fun EpisodePlayerScreen(
                             activeAudioMode = "SUB"
                         }
                     }
-                }
-            }
-
-            // Ensure Dual-Audio MKVs honor the chosen SUB/DUB mode even if Japanese is flagged default in the container
-            if (autoAppliedAudioAttempt != playbackAttempt && tracks.groups.any { it.type == C.TRACK_TYPE_AUDIO }) {
-                val desiredAudio = selectedStream?.audioType?.takeIf { it == "SUB" || it == "DUB" } ?: activeAudioMode
-                if (applyPreferredAudioTrack(exoPlayer, desiredAudio)) {
-                    autoAppliedAudioAttempt = playbackAttempt
                 }
             }
 
@@ -1145,6 +1156,7 @@ private fun EpisodePlayerScreen(
             scope.launch {
                 if (failedAttempt != playbackAttempt.toString()) return@launch
                 if (selectedOpenSub != null) {
+                    autoAppliedAdultSubFailed = true
                     useOpenSubtitle(null)
                     return@launch
                 }
@@ -1807,6 +1819,7 @@ private fun EpisodePlayerScreen(
         }
         // If user was stuck on initial prebuffer, pause live torrent stream so the offline download gets full bandwidth
         if (!hasRenderedFrame && selectedStream?.isTorrent == true) {
+            pausedStreamForDownloadInstead = true
             stopTorrent()
         }
     }

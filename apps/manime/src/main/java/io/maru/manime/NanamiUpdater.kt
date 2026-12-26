@@ -33,7 +33,7 @@ internal data class NanamiRelease(
 class NanamiUpdateFileProvider : FileProvider()
 
 internal object NanamiUpdater {
-    private const val REPO = "JmDemisana/maru-android-projects"
+    private const val REPO = "JmDemisana/maru-multiplatform-projects"
     private const val ROTATOR_TAG = "nanami-anime-rotator"
     private const val ROTATOR_APK = "nanami-anime-rotator.apk"
     private const val LATEST_TAG = "nanami-anime-latest"

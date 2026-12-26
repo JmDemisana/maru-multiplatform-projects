@@ -11,9 +11,11 @@ import com.sun.jna.Structure
 import com.sun.jna.ptr.PointerByReference
 import io.maru.manime.extensions.StremioAddonClient
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.ColorAlphaType
@@ -24,6 +26,7 @@ import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -90,6 +93,7 @@ internal interface LibMpvApi : Library {
     companion object {
         const val MPV_EVENT_NONE = 0
         const val MPV_EVENT_SHUTDOWN = 1
+        const val MPV_EVENT_START_FILE = 6
         const val MPV_EVENT_END_FILE = 7
         const val MPV_EVENT_FILE_LOADED = 8
         const val MPV_END_FILE_REASON_EOF = 0
@@ -183,11 +187,14 @@ class LibMpvPlayer {
     @Volatile private var updateCallbackRef: MpvRenderUpdateCallback? = null
 
     private val closed = AtomicBoolean(false)
+    private val nativeLock = Any()
     private val renderSignal = Semaphore(0)
     private val targetWidth = AtomicInteger(1280)
     private val targetHeight = AtomicInteger(720)
     private val frameCounter = AtomicLong(0L)
     private val mediaGeneration = AtomicLong(0L)
+    private val dispatchedGeneration = AtomicLong(0L)
+    private val activeEventGeneration = AtomicLong(0L)
 
     @Volatile private var hasActiveMedia = false
     @Volatile private var fileLoaded = false
@@ -204,7 +211,7 @@ class LibMpvPlayer {
         val loadedApi = loadLibMpv() ?: run {
             _state.value = _state.value.copy(
                 available = false,
-                error = "libmpv-2.dll could not be located next to Nanami Anime."
+                error = "libmpv-2.dll could not be located next to the app."
             )
             return false
         }
@@ -298,7 +305,8 @@ class LibMpvPlayer {
         subtitleScale: Float = 1.0f,
         subtitleMarginY: Int = 26,
         subtitleColorHex: String = "#FFFFFF",
-        subtitleBgOpacity: Float = 0.45f
+        subtitleBgOpacity: Float = 0.45f,
+        preferredAudioLang: String? = null
     ) {
         val gen = mediaGeneration.incrementAndGet()
         currentMediaUrl = url
@@ -326,9 +334,12 @@ class LibMpvPlayer {
             a.mpv_set_property_string(h, "volume", volume.coerceIn(0, 150).toString())
             a.mpv_set_property_string(h, "mute", if (muted) "yes" else "no")
             a.mpv_set_property_string(h, "speed", String.format(Locale.US, "%.2f", speed.coerceIn(0.5, 2.0)))
+            a.mpv_set_property_string(h, "alang", preferredAudioLang.orEmpty())
+            a.mpv_set_property_string(h, "aid", "auto")
             applySubtitleStyleInternal(a, h, subtitleScale, subtitleMarginY, subtitleColorHex, subtitleBgOpacity)
             a.mpv_set_property_string(h, "start", if (startSec > 1.0) String.format(Locale.US, "%.2f", startSec) else "none")
             a.mpv_set_property_string(h, "pause", "no")
+            dispatchedGeneration.set(gen)
             runCmd(a, h, "loadfile", url, "replace")
         }
     }
@@ -429,6 +440,7 @@ class LibMpvPlayer {
         endSec: Double,
         burnSubTrackId: Int?,
         externalSubtitlePath: String? = null,
+        audioTrackId: Int? = null,
         onProgress: (Int) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         val mediaUrl = currentMediaUrl ?: return@withContext Result.failure(IllegalStateException("No video loaded"))
@@ -437,9 +449,12 @@ class LibMpvPlayer {
         outputFile.parentFile?.mkdirs()
         if (outputFile.exists()) runCatching { outputFile.delete() }
 
-        val enc = loadedApi.mpv_create()
+        var encHandle: Pointer? = loadedApi.mpv_create()
             ?: return@withContext Result.failure(IllegalStateException("Could not create clip encoder"))
+        val enc = encHandle!!
         var encodeErr: String? = null
+        val extSub = externalSubtitlePath?.takeIf { it.isNotBlank() }
+        val preloadedExtSub = extSub != null && !extSub.contains(';')
         try {
             setOpt(loadedApi, enc, "hwdec", "no")
             setOpt(loadedApi, enc, "o", outputFile.absolutePath)
@@ -453,28 +468,51 @@ class LibMpvPlayer {
             setOpt(loadedApi, enc, "end", String.format(Locale.US, "%.3f", endSec))
             setOpt(loadedApi, enc, "ytdl", "no")
             setOpt(loadedApi, enc, "sub-auto", "no")
+            setOpt(loadedApi, enc, "subs-with-matching-audio", "no")
+            setOpt(loadedApi, enc, "sub-font", "Segoe UI")
+            setOpt(loadedApi, enc, "sub-bold", "yes")
+            setOpt(loadedApi, enc, "sub-border-size", "2.4")
             setOpt(loadedApi, enc, "user-agent", StremioAddonClient.BROWSER_UA)
-            if (!externalSubtitlePath.isNullOrBlank()) {
-                setOpt(loadedApi, enc, "sub-files", externalSubtitlePath)
-                setOpt(loadedApi, enc, "sid", "1")
+            if (audioTrackId != null && audioTrackId > 0) {
+                setOpt(loadedApi, enc, "aid", audioTrackId.toString())
+            }
+            if (preloadedExtSub && extSub != null) {
+                setOpt(loadedApi, enc, "sub-files", extSub)
+                setOpt(loadedApi, enc, "sid", "auto")
+            } else if (extSub != null) {
+                setOpt(loadedApi, enc, "sid", "no")
             } else if (burnSubTrackId != null && burnSubTrackId > 0) {
                 setOpt(loadedApi, enc, "sid", burnSubTrackId.toString())
             } else {
                 setOpt(loadedApi, enc, "sid", "no")
             }
-            applyHttpHeaders(loadedApi, enc, currentHeaders)
             val rc = loadedApi.mpv_initialize(enc)
             if (rc < 0) {
-                runCatching { loadedApi.mpv_terminate_destroy(enc) }
                 return@withContext Result.failure(IllegalStateException("Clip encoder init failed ($rc)"))
             }
+            applyHttpHeaders(loadedApi, enc, currentHeaders)
             runCmd(loadedApi, enc, "loadfile", mediaUrl, "replace")
 
             while (true) {
+                if (!currentCoroutineContext().isActive) {
+                    encodeErr = "Clip export cancelled."
+                    break
+                }
                 val evPtr = loadedApi.mpv_wait_event(enc, 0.2)
                 if (evPtr != null) {
                     val ev = MpvEvent(evPtr)
                     if (ev.event_id == LibMpvApi.MPV_EVENT_SHUTDOWN) break
+                    if (ev.event_id == LibMpvApi.MPV_EVENT_FILE_LOADED && extSub != null) {
+                        val tracks = parseTrackList(getPropString(loadedApi, enc, "track-list"))
+                        val externalTrack = tracks.firstOrNull { it.type == "sub" && it.external }
+                        if (externalTrack != null) {
+                            if (!externalTrack.selected) {
+                                loadedApi.mpv_set_property_string(enc, "sid", externalTrack.id.toString())
+                            }
+                        } else {
+                            runCmd(loadedApi, enc, "sub-add", extSub, "select")
+                        }
+                    }
                     if (ev.event_id == LibMpvApi.MPV_EVENT_END_FILE) {
                         if (ev.data != null) {
                             val end = MpvEventEndFile(ev.data!!)
@@ -494,8 +532,12 @@ class LibMpvPlayer {
         } catch (t: Throwable) {
             encodeErr = t.message ?: t.javaClass.simpleName
         } finally {
-            // CRITICAL: terminate & destroy enc FIRST so libmpv flushes and writes the MP4 moov trailer!
-            runCatching { loadedApi.mpv_terminate_destroy(enc) }
+            // CRITICAL: terminate & destroy enc exactly once so libmpv flushes and writes the MP4 moov trailer!
+            val toDestroy = encHandle
+            encHandle = null
+            if (toDestroy != null) {
+                runCatching { loadedApi.mpv_terminate_destroy(toDestroy) }
+            }
         }
 
         if (encodeErr != null) {
@@ -514,24 +556,27 @@ class LibMpvPlayer {
         if (!closed.compareAndSet(false, true)) return
         renderSignal.release()
         val a = api
-        val h = mpvHandle
-        val rctx = renderContext
-        mpvHandle = null
-        renderContext = null
-        if (a != null && h != null) {
-            runCatching { a.mpv_wakeup(h) }
-        }
-        runCatching { renderThread?.join(800) }
-        runCatching { eventThread?.join(800) }
-        if (a != null && rctx != null) {
-            runCatching { a.mpv_render_context_set_update_callback(rctx, null, null) }
-            runCatching { a.mpv_render_context_free(rctx) }
-        }
-        if (a != null && h != null) {
-            runCatching { a.mpv_terminate_destroy(h) }
+        mpvHandle?.let { h ->
+            if (a != null) runCatching { a.mpv_wakeup(h) }
         }
         commandExecutor.shutdownNow()
-        updateCallbackRef = null
+        runCatching { commandExecutor.awaitTermination(800, TimeUnit.MILLISECONDS) }
+        runCatching { renderThread?.join(800) }
+        runCatching { eventThread?.join(800) }
+        synchronized(nativeLock) {
+            val h = mpvHandle
+            val rctx = renderContext
+            mpvHandle = null
+            renderContext = null
+            if (a != null && rctx != null) {
+                runCatching { a.mpv_render_context_set_update_callback(rctx, null, null) }
+                runCatching { a.mpv_render_context_free(rctx) }
+            }
+            if (a != null && h != null) {
+                runCatching { a.mpv_terminate_destroy(h) }
+            }
+            updateCallbackRef = null
+        }
     }
 
     private fun startRenderLoop(loadedApi: LibMpvApi, rctx: Pointer) {
@@ -542,8 +587,9 @@ class LibMpvPlayer {
             var sizeMem: Memory? = null
             val formatMem = Memory(5).apply { setString(0, "bgr0") }
             val strideMem = Memory(Native.SIZE_T_SIZE.toLong())
-            var byteBuffers = arrayOf(ByteArray(0), ByteArray(0))
+            var byteBuffers = arrayOf(ByteArray(0), ByteArray(0), ByteArray(0))
             var skiaBitmaps: Array<Bitmap>? = null
+            var retiredBitmaps: Array<Bitmap>? = null
             var imageInfo: ImageInfo? = null
             var bufferIndex = 0
 
@@ -558,61 +604,70 @@ class LibMpvPlayer {
             renderParams[4].type = LibMpvApi.MPV_RENDER_PARAM_INVALID
             renderParams[4].data = null
 
-            while (!closed.get()) {
-                try {
-                    renderSignal.acquire()
-                    if (closed.get()) break
-                    val flags = loadedApi.mpv_render_context_update(rctx)
-                    if ((flags and LibMpvApi.MPV_RENDER_UPDATE_FRAME) == 0L) continue
-                    if (!hasActiveMedia) continue
+            try {
+                while (!closed.get()) {
+                    try {
+                        renderSignal.acquire()
+                        if (closed.get()) break
+                        val flags = loadedApi.mpv_render_context_update(rctx)
+                        if ((flags and LibMpvApi.MPV_RENDER_UPDATE_FRAME) == 0L) continue
+                        if (!hasActiveMedia) continue
 
-                    val desiredW = targetWidth.get()
-                    val desiredH = targetHeight.get()
-                    if (desiredW != curW || desiredH != curH || nativeBuf == null || skiaBitmaps == null) {
-                        curW = desiredW
-                        curH = desiredH
-                        val stride = curW * 4
-                        val byteCount = stride * curH
-                        nativeBuf = Memory(byteCount.toLong())
-                        sizeMem = Memory(8).apply {
-                            setInt(0, curW)
-                            setInt(4, curH)
+                        val desiredW = targetWidth.get()
+                        val desiredH = targetHeight.get()
+                        if (desiredW != curW || desiredH != curH || nativeBuf == null || skiaBitmaps == null) {
+                            curW = desiredW
+                            curH = desiredH
+                            val stride = curW * 4
+                            val byteCount = stride * curH
+                            nativeBuf = Memory(byteCount.toLong())
+                            sizeMem = Memory(8).apply {
+                                setInt(0, curW)
+                                setInt(4, curH)
+                            }
+                            if (Native.SIZE_T_SIZE == 8) strideMem.setLong(0, stride.toLong())
+                            else strideMem.setInt(0, stride)
+                            byteBuffers = arrayOf(ByteArray(byteCount), ByteArray(byteCount), ByteArray(byteCount))
+                            val info = ImageInfo(curW, curH, ColorType.BGRA_8888, ColorAlphaType.OPAQUE)
+                            imageInfo = info
+                            retiredBitmaps?.forEach { bmp -> runCatching { bmp.close() } }
+                            retiredBitmaps = skiaBitmaps
+                            skiaBitmaps = arrayOf(
+                                Bitmap().apply { allocPixels(info) },
+                                Bitmap().apply { allocPixels(info) },
+                                Bitmap().apply { allocPixels(info) }
+                            )
+                            renderParams[0].data = sizeMem
+                            renderParams[3].data = nativeBuf
+                            renderParams.forEach { it.write() }
                         }
-                        if (Native.SIZE_T_SIZE == 8) strideMem.setLong(0, stride.toLong())
-                        else strideMem.setInt(0, stride)
-                        byteBuffers = arrayOf(ByteArray(byteCount), ByteArray(byteCount))
-                        val info = ImageInfo(curW, curH, ColorType.BGRA_8888, ColorAlphaType.OPAQUE)
-                        imageInfo = info
-                        skiaBitmaps = arrayOf(
-                            Bitmap().apply { allocPixels(info) },
-                            Bitmap().apply { allocPixels(info) }
-                        )
-                        renderParams[0].data = sizeMem
-                        renderParams[3].data = nativeBuf
-                        renderParams.forEach { it.write() }
-                    }
 
-                    val rc = loadedApi.mpv_render_context_render(rctx, renderParams[0])
-                    if (rc >= 0) {
-                        val slot = bufferIndex and 1
-                        bufferIndex++
-                        val bytes = byteBuffers[slot]
-                        nativeBuf!!.read(0, bytes, 0, bytes.size)
-                        val stride = curW * 4
-                        val info = imageInfo ?: ImageInfo(curW, curH, ColorType.BGRA_8888, ColorAlphaType.OPAQUE)
-                        val bmp = skiaBitmaps!![slot]
-                        bmp.installPixels(info, bytes, stride)
-                        _frame.value = RenderedVideoFrame(
-                            image = bmp.asComposeImageBitmap(),
-                            width = curW,
-                            height = curH,
-                            frameNumber = frameCounter.incrementAndGet()
-                        )
+                        val rc = loadedApi.mpv_render_context_render(rctx, renderParams[0])
+                        if (rc >= 0) {
+                            val slot = bufferIndex % 3
+                            bufferIndex++
+                            val bytes = byteBuffers[slot]
+                            nativeBuf!!.read(0, bytes, 0, bytes.size)
+                            val stride = curW * 4
+                            val info = imageInfo ?: ImageInfo(curW, curH, ColorType.BGRA_8888, ColorAlphaType.OPAQUE)
+                            val bmp = skiaBitmaps!![slot]
+                            bmp.installPixels(info, bytes, stride)
+                            _frame.value = RenderedVideoFrame(
+                                image = bmp.asComposeImageBitmap(),
+                                width = curW,
+                                height = curH,
+                                frameNumber = frameCounter.incrementAndGet()
+                            )
+                        }
+                    } catch (_: InterruptedException) {
+                        break
+                    } catch (_: Throwable) {
                     }
-                } catch (_: InterruptedException) {
-                    break
-                } catch (_: Throwable) {
                 }
+            } finally {
+                _frame.value = null
+                retiredBitmaps?.forEach { bmp -> runCatching { bmp.close() } }
+                skiaBitmaps?.forEach { bmp -> runCatching { bmp.close() } }
             }
         }, "NanamiMpvRender").apply {
             isDaemon = true
@@ -630,16 +685,23 @@ class LibMpvPlayer {
                         val ev = MpvEvent(evPtr)
                         when (ev.event_id) {
                             LibMpvApi.MPV_EVENT_SHUTDOWN -> break
+                            LibMpvApi.MPV_EVENT_START_FILE -> {
+                                activeEventGeneration.set(dispatchedGeneration.get())
+                                fileLoaded = false
+                                lastError = null
+                            }
                             LibMpvApi.MPV_EVENT_FILE_LOADED -> {
-                                fileLoaded = true
-                                val sub = pendingSub
-                                if (sub != null) {
-                                    pendingSub = null
-                                    submitMpv { a, h -> runCmd(a, h, "sub-add", sub.url, "select", sub.title) }
+                                if (activeEventGeneration.get() == mediaGeneration.get() && hasActiveMedia) {
+                                    fileLoaded = true
+                                    val sub = pendingSub
+                                    if (sub != null) {
+                                        pendingSub = null
+                                        submitMpv { a, h -> runCmd(a, h, "sub-add", sub.url, "select", sub.title) }
+                                    }
                                 }
                             }
                             LibMpvApi.MPV_EVENT_END_FILE -> {
-                                if (ev.data != null) {
+                                if (activeEventGeneration.get() == mediaGeneration.get() && hasActiveMedia && ev.data != null) {
                                     val end = MpvEventEndFile(ev.data!!)
                                     if (end.reason == LibMpvApi.MPV_END_FILE_REASON_ERROR) {
                                         lastError = when (end.error) {
@@ -710,11 +772,16 @@ class LibMpvPlayer {
     }
 
     private fun submitMpv(block: (LibMpvApi, Pointer) -> Unit) {
-        if (closed.get()) return
-        commandExecutor.execute {
-            val a = api ?: return@execute
-            val h = mpvHandle ?: return@execute
-            runCatching { block(a, h) }
+        if (closed.get() || commandExecutor.isShutdown) return
+        runCatching {
+            commandExecutor.execute {
+                synchronized(nativeLock) {
+                    if (closed.get()) return@synchronized
+                    val a = api ?: return@synchronized
+                    val h = mpvHandle ?: return@synchronized
+                    runCatching { block(a, h) }
+                }
+            }
         }
     }
 
@@ -724,10 +791,19 @@ class LibMpvPlayer {
         val ref = headers.entries.firstOrNull { it.key.equals("referer", true) }?.value.orEmpty()
         a.mpv_set_property_string(h, "user-agent", ua)
         a.mpv_set_property_string(h, "referrer", ref)
-        val extra = headers.entries
+        val extraEntries = headers.entries
             .filterNot { it.key.equals("user-agent", true) || it.key.equals("referer", true) }
-            .joinToString(",") { "${it.key}: ${it.value}" }
-        a.mpv_set_property_string(h, "http-header-fields", extra)
+            .map { "${it.key}: ${it.value}" }
+        if (extraEntries.isEmpty()) {
+            a.mpv_set_property_string(h, "http-header-fields", "")
+        } else if (extraEntries.none { ',' in it }) {
+            a.mpv_set_property_string(h, "http-header-fields", extraEntries.joinToString(","))
+        } else {
+            runCmd(a, h, "change-list", "http-header-fields", "clr", "")
+            extraEntries.forEach { headerLine ->
+                runCmd(a, h, "change-list", "http-header-fields", "append", headerLine)
+            }
+        }
     }
 
     private fun applySubtitleStyleInternal(
@@ -816,6 +892,8 @@ class LibMpvPlayer {
             System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }?.let { local ->
                 out += File(local, "Programs/Nanami Anime/app/resources/libmpv-2.dll")
                 out += File(local, "Programs/Nanami Anime/libmpv-2.dll")
+                out += File(local, "Programs/Nanami Movies/app/resources/libmpv-2.dll")
+                out += File(local, "Programs/Nanami Movies/libmpv-2.dll")
             }
             return out.distinctBy { it.absolutePath }
         }

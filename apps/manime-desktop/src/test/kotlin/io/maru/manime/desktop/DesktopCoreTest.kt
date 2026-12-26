@@ -154,4 +154,18 @@ class DesktopCoreTest {
         NanamiTheaterModeState.exitTheaterMode()
         assertFalse(NanamiTheaterModeState.isTheaterMode.value)
     }
+
+    @Test
+    fun updaterVersionCodeGuardAndBracketedUriParsingWork() {
+        assertTrue(DesktopUpdater.isNewerRelease("21-rotator.05", 21005L, "21-rotator.04", 21004L))
+        assertFalse(DesktopUpdater.isNewerRelease("21-rotator.04", 21004L, "21-rotator.04", 21004L))
+        assertFalse(DesktopUpdater.isNewerRelease("21-rotator.03", 21003L, "21-rotator.04", 21004L))
+        assertTrue(DesktopUpdater.isNewerRelease("21", 21999L, "21-rotator.04", 21004L))
+
+        val parsed = android.net.Uri.parse("https://cdn.example.com/anime/[SubsPlease] Sailor Moon - 01.mkv?token=abc")
+        assertEquals("https", parsed.scheme)
+        assertEquals("cdn.example.com", parsed.host)
+        assertEquals("abc", parsed.getQueryParameter("token"))
+        assertTrue(parsed.path.orEmpty().contains("Sailor Moon"))
+    }
 }

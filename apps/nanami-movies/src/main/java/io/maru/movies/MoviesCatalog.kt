@@ -14,11 +14,16 @@ import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.net.URLEncoder
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.time.Instant
 import java.time.LocalDate
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 enum class MovieKind(val addonType: String) {
@@ -230,6 +235,10 @@ class MoviesCatalog(private val client: OkHttpClient = OkHttpClient()) {
     private suspend fun animeLookup(imdbId: String, countries: List<String>): Boolean? {
         if (countries.firstOrNull().isJapan()) return true
         animeMappings.get(imdbId)?.let { return it }
+        readDiskAnimeMapping(imdbId)?.let { cached ->
+            animeMappings.put(imdbId, cached)
+            return cached
+        }
         val url = ANIME_INDEX.newBuilder().addQueryParameter("imdb_id", imdbId).build()
         val request = Request.Builder().url(url).build()
         var isAnime: Boolean? = null
@@ -247,25 +256,42 @@ class MoviesCatalog(private val client: OkHttpClient = OkHttpClient()) {
                 null
             }
         }
-        if (isAnime != null) animeMappings.put(imdbId, isAnime!!)
+        if (isAnime != null) {
+            animeMappings.put(imdbId, isAnime!!)
+            writeDiskAnimeMapping(imdbId, isAnime!!)
+        }
         return isAnime
     }
 
     private suspend fun json(request: Request, bypassCache: Boolean = false): JSONObject? {
         val url = request.url
+        val urlStr = url.toString()
+        val nowMs = System.currentTimeMillis()
         if (!bypassCache) {
             responses.get(url)?.takeIf {
-                System.nanoTime() - it.loadedAt < TimeUnit.MINUTES.toNanos(3)
+                System.nanoTime() - it.loadedAt < TimeUnit.MINUTES.toNanos(15)
             }?.let { return it.data }
+            readDiskResponse(urlStr, maxAgeMs = DISK_FRESH_TTL_MS, nowMs = nowMs)?.let { diskJson ->
+                responses.put(url, CatalogResponse(diskJson, diskJson.toString().length * 3, System.nanoTime()))
+                return diskJson
+            }
         }
 
-        return client.newCall(request).apply { timeout().timeout(12, TimeUnit.SECONDS) }.readResponse {
-            if (it.code == 404) return@readResponse null
-            if (!it.isSuccessful) throw IOException("Catalog request failed (${it.code}).")
-            val body = it.body?.string() ?: throw IOException("Catalog response was empty.")
-            val data = JSONObject(body)
-            responses.put(url, CatalogResponse(data, body.length * 3, System.nanoTime()))
-            data
+        return try {
+            client.newCall(request).apply { timeout().timeout(12, TimeUnit.SECONDS) }.readResponse {
+                if (it.code == 404) return@readResponse null
+                if (!it.isSuccessful) throw IOException("Catalog request failed (${it.code}).")
+                val body = it.body?.string() ?: throw IOException("Catalog response was empty.")
+                val data = JSONObject(body)
+                responses.put(url, CatalogResponse(data, body.length * 3, System.nanoTime()))
+                writeDiskResponse(urlStr, body, nowMs)
+                data
+            }
+        } catch (err: IOException) {
+            // Serve stale disk copy on transient network outage instead of an empty screen
+            readDiskResponse(urlStr, maxAgeMs = DISK_STALE_TTL_MS, nowMs = nowMs)?.also { stale ->
+                responses.put(url, CatalogResponse(stale, stale.toString().length * 3, System.nanoTime()))
+            } ?: throw err
         }
     }
 
@@ -281,6 +307,127 @@ class MoviesCatalog(private val client: OkHttpClient = OkHttpClient()) {
         private val ANIME_INDEX = "https://api.ani.zip/mappings".toHttpUrl()
         private val IMDB_ID = Regex("tt[0-9]+")
         private val YOUTUBE_ID = Regex("[A-Za-z0-9_-]{11}")
+
+        private const val DISK_FRESH_TTL_MS = 20L * 60L * 1000L
+        private const val DISK_STALE_TTL_MS = 7L * 24L * 60L * 60L * 1000L
+        private const val ANIME_MAPPING_TTL_MS = 14L * 24L * 60L * 60L * 1000L
+        private const val MAX_DISK_ENTRIES = 280
+
+        @Volatile
+        private var diskCacheDir: File? = null
+        private val diskIoLock = Any()
+        private val animeMapLock = Any()
+        private val diskAnimeMappings = ConcurrentHashMap<String, Pair<Boolean, Long>>()
+        @Volatile
+        private var diskAnimeLoaded = false
+
+        fun initDiskCache(cacheDir: File) {
+            val dir = File(cacheDir, "movies_catalog_cache_v1")
+            runCatching { dir.mkdirs() }
+            diskCacheDir = dir
+            loadDiskAnimeMappings()
+        }
+
+        private fun cacheKeyHash(url: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(url.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
+
+        private fun loadDiskAnimeMappings() {
+            val dir = diskCacheDir ?: return
+            if (diskAnimeLoaded) return
+            synchronized(animeMapLock) {
+                if (diskAnimeLoaded) return
+                runCatching {
+                    val f = File(dir, "anime_mappings.json")
+                    if (f.isFile) {
+                        val root = JSONObject(f.readText(Charsets.UTF_8))
+                        val now = System.currentTimeMillis()
+                        for (k in root.keys()) {
+                            val obj = root.optJSONObject(k) ?: continue
+                            val ts = obj.optLong("t", 0L)
+                            if (ts > 0L && now - ts <= ANIME_MAPPING_TTL_MS) {
+                                diskAnimeMappings[k] = obj.optBoolean("a", false) to ts
+                            }
+                        }
+                    }
+                }
+                diskAnimeLoaded = true
+            }
+        }
+
+        private fun readDiskAnimeMapping(imdbId: String): Boolean? {
+            if (diskCacheDir == null) return null
+            if (!diskAnimeLoaded) loadDiskAnimeMappings()
+            val pair = diskAnimeMappings[imdbId] ?: return null
+            return if (System.currentTimeMillis() - pair.second <= ANIME_MAPPING_TTL_MS) pair.first else null
+        }
+
+        private fun writeDiskAnimeMapping(imdbId: String, isAnime: Boolean) {
+            val dir = diskCacheDir ?: return
+            val now = System.currentTimeMillis()
+            diskAnimeMappings[imdbId] = isAnime to now
+            synchronized(animeMapLock) {
+                runCatching {
+                    if (!dir.isDirectory) dir.mkdirs()
+                    val root = JSONObject()
+                    val entries = diskAnimeMappings.entries
+                        .filter { now - it.value.second <= ANIME_MAPPING_TTL_MS }
+                        .sortedByDescending { it.value.second }
+                        .take(1_200)
+                    for ((k, pair) in entries) {
+                        root.put(k, JSONObject().put("a", pair.first).put("t", pair.second))
+                    }
+                    val target = File(dir, "anime_mappings.json")
+                    val tmp = File(dir, "anime_mappings.json.tmp")
+                    tmp.writeText(root.toString(), Charsets.UTF_8)
+                    runCatching {
+                        Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                    }.onFailure {
+                        runCatching { Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING) }
+                    }
+                }
+            }
+        }
+
+        private fun readDiskResponse(url: String, maxAgeMs: Long, nowMs: Long): JSONObject? {
+            val dir = diskCacheDir ?: return null
+            val f = File(dir, "${cacheKeyHash(url)}.json")
+            if (!f.isFile) return null
+            return runCatching {
+                val wrapper = JSONObject(f.readText(Charsets.UTF_8))
+                val ts = wrapper.optLong("t", 0L)
+                if (ts <= 0L || nowMs - ts > maxAgeMs) return@runCatching null
+                val rawBody = wrapper.optString("b", "").takeIf { it.isNotBlank() } ?: return@runCatching null
+                f.setLastModified(nowMs)
+                JSONObject(rawBody)
+            }.getOrNull()
+        }
+
+        private fun writeDiskResponse(url: String, body: String, nowMs: Long) {
+            val dir = diskCacheDir ?: return
+            synchronized(diskIoLock) {
+                runCatching {
+                    if (!dir.isDirectory) dir.mkdirs()
+                    val hash = cacheKeyHash(url)
+                    val target = File(dir, "$hash.json")
+                    val tmp = File(dir, "$hash.json.tmp")
+                    val wrapper = JSONObject().put("t", nowMs).put("b", body)
+                    tmp.writeText(wrapper.toString(), Charsets.UTF_8)
+                    runCatching {
+                        Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                    }.onFailure {
+                        runCatching { Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING) }
+                    }
+                    val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".json") && f.name != "anime_mappings.json" }
+                    if (files != null && files.size > MAX_DISK_ENTRIES) {
+                        files.sortedBy { it.lastModified() }
+                            .take(files.size - MAX_DISK_ENTRIES)
+                            .forEach { old -> runCatching { old.delete() } }
+                    }
+                }
+            }
+        }
     }
 }
 

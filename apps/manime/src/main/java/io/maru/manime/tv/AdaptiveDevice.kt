@@ -342,7 +342,10 @@ internal fun RegisterTheaterContentEntry(handler: () -> Boolean) {
  */
 @Stable
 internal class NanamiFocusMemory {
-    private val requesters = mutableMapOf<Any, FocusRequester>()
+    private val requesters = object : LinkedHashMap<Any, FocusRequester>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Any, FocusRequester>?): Boolean =
+            size > 128
+    }
     private var lastRequester: FocusRequester? = null
     private var lastKey: Any? = null
 

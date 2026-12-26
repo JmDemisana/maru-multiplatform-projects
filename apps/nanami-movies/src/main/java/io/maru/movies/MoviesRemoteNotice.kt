@@ -63,7 +63,7 @@ internal object MoviesRemoteNoticeManager {
         "https://maruchan.pages.dev/apps/remote-notice.json",
         "https://raw.githubusercontent.com/JmDemisana/maru-website-cloudflare/main/public/apps/remote-notice.json",
     )
-    const val RELEASES_FALLBACK_URL = "https://github.com/JmDemisana/maru-android-projects/releases"
+    const val RELEASES_FALLBACK_URL = "https://github.com/JmDemisana/maru-multiplatform-projects/releases"
 
     private val client = OkHttpClient.Builder()
         .callTimeout(6, TimeUnit.SECONDS)

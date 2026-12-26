@@ -200,6 +200,7 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
         applyDarkSystemBars()
+        MoviesCatalog.initDiskCache(applicationContext.cacheDir)
         val catalog = MoviesCatalog()
         val library = MovieLibrary(applicationContext)
         val simkl = Simkl(applicationContext)

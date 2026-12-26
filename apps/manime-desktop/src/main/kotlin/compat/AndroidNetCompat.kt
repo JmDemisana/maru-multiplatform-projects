@@ -6,23 +6,44 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 
 class Uri private constructor(private val raw: String) {
+    private fun parsedUri(): URI? =
+        runCatching { URI(raw) }.getOrNull() ?: runCatching {
+            val sanitized = raw
+                .replace(" ", "%20")
+                .replace("[", "%5B")
+                .replace("]", "%5D")
+                .replace("|", "%7C")
+                .replace("^", "%5E")
+                .replace("{", "%7B")
+                .replace("}", "%7D")
+            URI(sanitized)
+        }.getOrNull()
+
     val scheme: String?
-        get() = runCatching { URI(raw).scheme }.getOrNull()
+        get() = parsedUri()?.scheme ?: run {
+            val idx = raw.indexOf(':')
+            if (idx > 0) raw.substring(0, idx).takeIf { it.all { c -> c.isLetterOrDigit() || c in "+.-" } } else null
+        }
 
     val host: String?
-        get() = runCatching { URI(raw).host }.getOrNull()
+        get() = parsedUri()?.host ?: run {
+            val after = raw.substringAfter("://", "")
+            if (after.isBlank()) null
+            else after.substringBefore('/').substringBefore('?').substringBefore('#').substringBefore(':').takeIf { it.isNotBlank() }
+        }
 
     val path: String?
         get() = runCatching {
-            if (raw.startsWith("file:", ignoreCase = true)) File(URI(raw)).absolutePath
-            else URI(raw).path
+            val uri = parsedUri()
+            if (raw.startsWith("file:", ignoreCase = true) && uri != null) File(uri).absolutePath
+            else uri?.path ?: raw.substringAfter("://", raw).substringAfter('/', "").let { if (it.isEmpty()) null else "/${it.substringBefore('?').substringBefore('#')}" }
         }.getOrNull()
 
     val lastPathSegment: String?
         get() = path?.substringAfterLast('/')?.substringAfterLast('\\')
 
     fun getQueryParameter(key: String): String? {
-        val query = runCatching { URI(raw).rawQuery }.getOrNull() ?: raw.substringAfter('?', "").substringBefore('#')
+        val query = parsedUri()?.rawQuery ?: raw.substringAfter('?', "").substringBefore('#')
         if (query.isBlank()) return null
         for (pair in query.split('&')) {
             val idx = pair.indexOf('=')

@@ -42,6 +42,7 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
+import io.maru.manime.extensions.StremioAddonClient
 import io.maru.manime.torrent.STREAM_READ_TIMEOUT_MS
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -398,7 +399,10 @@ internal class SnippetExporter(private val context: Context) {
     ) {
         val baseDataSource = DefaultDataSource.Factory(
             appContext,
-            DefaultHttpDataSource.Factory().setReadTimeoutMs(STREAM_READ_TIMEOUT_MS)
+            DefaultHttpDataSource.Factory()
+                .setReadTimeoutMs(STREAM_READ_TIMEOUT_MS)
+                .setAllowCrossProtocolRedirects(true)
+                .setUserAgent(StremioAddonClient.BROWSER_UA)
         )
         val dataSourceFactory = if (headers.isEmpty()) {
             baseDataSource

@@ -321,6 +321,7 @@ internal class SubtitleBitmapOverlay(
         val sizeMultiplier = when (subtitleSize.uppercase()) {
             "SMALL" -> 0.042f
             "LARGE" -> 0.064f
+            "EXTRA_LARGE" -> 0.074f
             else -> 0.052f
         }
         val textSizePx = (frameHeight * sizeMultiplier).coerceIn(18f, 76f)

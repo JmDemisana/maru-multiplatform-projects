@@ -21,9 +21,13 @@ import io.maru.movies.desktop.MoviesDesktopBuildInfo
 import io.maru.movies.desktop.engine.MoviesDesktopPlatform
 import io.maru.movies.desktop.engine.MoviesDesktopStore
 import kotlinx.coroutines.launch
+import kotlin.system.exitProcess
+
+internal val LocalMoviesDesktopCleanExit = staticCompositionLocalOf<(() -> Unit)?> { null }
 
 @Composable
 internal fun MoviesSupportActions(context: Context) {
+    val cleanExit = LocalMoviesDesktopCleanExit.current
     val scope = rememberCoroutineScope()
     var checking by remember { mutableStateOf(false) }
     var installing by remember { mutableStateOf(false) }
@@ -64,7 +68,7 @@ internal fun MoviesSupportActions(context: Context) {
                             MoviesUpdater.download(context, rel) { p -> progress = p }
                         }.onSuccess {
                             statusText = "Launching installer for ${formatMoviesVersionLabel(rel.name)}..."
-                            System.exit(0)
+                            cleanExit?.invoke() ?: exitProcess(0)
                         }.onFailure { err ->
                             installing = false
                             statusText = "Install failed: ${err.message ?: "Error"}"

@@ -2,6 +2,8 @@
 
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.KeyEvent
 import androidx.annotation.OptIn
@@ -76,15 +78,24 @@ class PlayerForegroundService : MediaSessionService() {
         private var activeSession: MediaSession? = null
         @Volatile
         private var instance: PlayerForegroundService? = null
+        private val mainHandler = Handler(Looper.getMainLooper())
+        @Volatile
+        private var pendingStopRunnable: Runnable? = null
 
         fun attach(context: Context, session: MediaSession): Boolean {
+            pendingStopRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingStopRunnable = null
             activeSession?.let { prev ->
                 if (prev !== session) instance?.removeSession(prev)
             }
             activeSession = session
-            instance?.addSession(session)
+            val running = instance
+            if (running != null) {
+                running.addSession(session)
+                return true
+            }
             return runCatching {
-                context.startService(Intent(context, PlayerForegroundService::class.java)) != null
+                context.applicationContext.startService(Intent(context.applicationContext, PlayerForegroundService::class.java)) != null
             }.onFailure { err ->
                 Log.w("PlayerForegroundService", "Could not bind MediaSessionService", err)
             }.getOrDefault(false)
@@ -94,9 +105,18 @@ class PlayerForegroundService : MediaSessionService() {
             if (activeSession !== session) return
             instance?.removeSession(session)
             activeSession = null
-            runCatching {
-                context.stopService(Intent(context, PlayerForegroundService::class.java))
+            val appCtx = context.applicationContext
+            pendingStopRunnable?.let { mainHandler.removeCallbacks(it) }
+            val stopTask = Runnable {
+                if (activeSession == null) {
+                    runCatching {
+                        appCtx.stopService(Intent(appCtx, PlayerForegroundService::class.java))
+                    }
+                }
             }
+            pendingStopRunnable = stopTask
+            // Brief grace window so episode transitions reuse the live service without Android 12+ background start failures.
+            mainHandler.postDelayed(stopTask, 750L)
         }
     }
 }

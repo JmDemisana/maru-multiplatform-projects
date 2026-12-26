@@ -75,6 +75,7 @@ import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
 import io.maru.manime.cast.NanamiCastSubtitleHelper
+import io.maru.manime.extensions.StremioAddonClient
 import io.maru.manime.extensions.StremioStreamResult
 import io.maru.manime.extensions.SubtitleTrack
 import io.maru.manime.player.LiveCueRecorder
@@ -1122,7 +1123,10 @@ private fun MoviePlaybackSession(
         val direct = source.httpUri()
         if (direct != null) {
             status = "Connecting to $unitLabel stream…"
-            val factory = DefaultHttpDataSource.Factory().setDefaultRequestProperties(source.headers)
+            val factory = DefaultHttpDataSource.Factory()
+                .setAllowCrossProtocolRedirects(true)
+                .setUserAgent(StremioAddonClient.BROWSER_UA)
+                .setDefaultRequestProperties(source.headers)
             activeMedia = PlayerMedia(direct, factory)
             return@LaunchedEffect
         }

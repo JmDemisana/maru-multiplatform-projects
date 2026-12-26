@@ -111,4 +111,12 @@ class MoviesDesktopCoreTest {
         NanamiTheaterModeState.exitTheaterMode()
         assertFalse(NanamiTheaterModeState.isTheaterMode.value)
     }
+
+    @Test
+    fun moviesDesktopUpdaterPreventsRotatorDowngrades() {
+        assertTrue(MoviesDesktopUpdater.isNewerRelease("21-rotator.06", 21006L, "21-rotator.05", 21005L))
+        assertFalse(MoviesDesktopUpdater.isNewerRelease("21-rotator.05", 21005L, "21-rotator.05", 21005L))
+        assertFalse(MoviesDesktopUpdater.isNewerRelease("21-rotator.04", 21004L, "21-rotator.05", 21005L))
+        assertTrue(MoviesDesktopUpdater.isNewerRelease("21", 21999L, "21-rotator.05", 21005L))
+    }
 }

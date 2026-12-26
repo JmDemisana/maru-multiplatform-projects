@@ -50,6 +50,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
@@ -284,6 +285,7 @@ internal fun Modifier.nanamiDragScroll(
                     }
                     break
                 }
+                if (!dragging && !event.buttons.isPrimaryPressed) break
 
                 val delta = change.positionChange()
                 totalX += delta.x
@@ -297,7 +299,7 @@ internal fun Modifier.nanamiDragScroll(
                         dragging = true
                         val initialStep = if (orientation == Orientation.Horizontal) -totalX else -totalY
                         change.consume()
-                        scope.launch { state.scrollBy(initialStep) }
+                        state.dispatchRawDelta(initialStep)
                     } else if (cross > slop * 1.6f && cross > primary * 1.4f) {
                         // User is dragging along the perpendicular axis; yield cleanly to parent/child
                         break
@@ -306,7 +308,7 @@ internal fun Modifier.nanamiDragScroll(
                     val step = if (orientation == Orientation.Horizontal) -delta.x else -delta.y
                     change.consume()
                     if (abs(step) > 0.05f) {
-                        scope.launch { state.scrollBy(step) }
+                        state.dispatchRawDelta(step)
                     }
                 }
             }
@@ -352,6 +354,7 @@ internal fun Modifier.nanamiPagerDragScroll(
                     }
                     break
                 }
+                if (!dragging && !event.buttons.isPrimaryPressed) break
 
                 val delta = change.positionChange()
                 totalX += delta.x
@@ -362,14 +365,14 @@ internal fun Modifier.nanamiPagerDragScroll(
                     if (abs(totalX) > slop && abs(totalX) > abs(totalY) * 1.25f) {
                         dragging = true
                         change.consume()
-                        scope.launch { pagerState.scrollBy(-totalX) }
+                        pagerState.dispatchRawDelta(-totalX)
                     } else if (abs(totalY) > slop * 1.5f && abs(totalY) > abs(totalX) * 1.3f) {
                         break
                     }
                 } else {
                     change.consume()
                     if (abs(delta.x) > 0.05f) {
-                        scope.launch { pagerState.scrollBy(-delta.x) }
+                        pagerState.dispatchRawDelta(-delta.x)
                     }
                 }
             }
@@ -432,7 +435,10 @@ internal fun RegisterTheaterContentEntry(handler: () -> Boolean) {
 
 @Stable
 internal class NanamiFocusMemory {
-    private val requesters = mutableMapOf<Any, FocusRequester>()
+    private val requesters = object : LinkedHashMap<Any, FocusRequester>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Any, FocusRequester>?): Boolean =
+            size > 128
+    }
     private var lastRequester: FocusRequester? = null
     private var lastKey: Any? = null
 

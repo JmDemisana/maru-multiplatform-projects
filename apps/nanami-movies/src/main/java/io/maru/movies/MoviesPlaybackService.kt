@@ -2,6 +2,8 @@ package io.maru.movies
 
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.KeyEvent
 import androidx.annotation.OptIn
@@ -73,13 +75,23 @@ class MoviesPlaybackService : MediaSessionService() {
         private var activeSession: MediaSession? = null
         @Volatile
         private var instance: MoviesPlaybackService? = null
+        private val stopHandler = Handler(Looper.getMainLooper())
+        @Volatile
+        private var pendingStop: Runnable? = null
+        private const val STOP_DELAY_MS = 750L
 
         internal fun attach(context: Context, session: MediaSession): Boolean {
+            pendingStop?.let { stopHandler.removeCallbacks(it) }
+            pendingStop = null
             activeSession?.let { prev ->
                 if (prev !== session) instance?.removeSession(prev)
             }
             activeSession = session
-            instance?.addSession(session)
+            val live = instance
+            if (live != null) {
+                live.addSession(session)
+                return true
+            }
             return runCatching {
                 context.startService(Intent(context, MoviesPlaybackService::class.java)) != null
             }.onFailure { err ->
@@ -91,9 +103,17 @@ class MoviesPlaybackService : MediaSessionService() {
             if (activeSession !== session) return
             instance?.removeSession(session)
             activeSession = null
-            runCatching {
-                context.stopService(Intent(context, MoviesPlaybackService::class.java))
+            val appCtx = context.applicationContext
+            pendingStop?.let { stopHandler.removeCallbacks(it) }
+            val task = Runnable {
+                if (activeSession == null) {
+                    runCatching {
+                        appCtx.stopService(Intent(appCtx, MoviesPlaybackService::class.java))
+                    }
+                }
             }
+            pendingStop = task
+            stopHandler.postDelayed(task, STOP_DELAY_MS)
         }
     }
 }

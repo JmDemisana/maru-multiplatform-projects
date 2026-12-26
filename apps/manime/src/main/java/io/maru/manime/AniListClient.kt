@@ -19,7 +19,11 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -92,7 +96,7 @@ internal fun parseAniListRetryAfterSeconds(
 }
 
 internal const val ANILIST_RATE_LIMIT_MESSAGE =
-    "Results cannot be loaded at the moment. That's not your internet, that is AniList hitting rate limits. There's probably a lot of people currently using the app. This doesn't happen often."
+    "AniList is temporarily rate-limiting requests right now. Your connection is fine; please wait a moment and try again."
 
 internal fun isAniListRateLimitError(error: Throwable?): Boolean =
     (error as? AniListRequestException)?.status == 429
@@ -457,6 +461,30 @@ data class SearchPage(
     val total: Int?
 )
 
+data class AnimeListOverlay(
+    val listEntryId: Int?,
+    val listStatus: String?,
+    val progress: Int,
+    val score: Double?,
+    val notes: String?,
+    val isPrivate: Boolean,
+    val updatedAt: Long?,
+    val createdAt: Long?
+)
+
+data class AnimeDetailBundle(
+    val media: AnimeMedia,
+    val streamingEpisodes: List<StreamingEpisode>,
+    val cast: List<CastMember>,
+    val similar: List<AnimeMedia>
+)
+
+data class AnimePersonalOverlay(
+    val listOverlay: AnimeListOverlay?,
+    val friends: List<FriendAnimeStatus>,
+    val friendsLoadError: Throwable? = null
+)
+
 object AniListClient {
     private const val ENDPOINT = "https://graphql.anilist.co"
     const val MASTER_CLIENT_ID = "52524"
@@ -472,7 +500,9 @@ object AniListClient {
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     private val dubCastCache = ConcurrentHashMap<Int, Boolean>()
 
-    // Rate-limit proofing: bounded LRU TTL cache + 6h stale-if-error + in-flight dedup + adaptive pacer.
+    private enum class MutationScope { LIST, SOCIAL, FOLLOW, ALL }
+
+    // Rate-limit proofing: RAM + persistent disk LRU TTL cache + 7d stale-if-error + in-flight dedup + adaptive pacer.
     private data class CachedGraphQL(
         val dataJson: String,
         val storedAtMs: Long,
@@ -484,13 +514,19 @@ object AniListClient {
         val fromStaleFallback: Boolean
     )
 
-    private const val MAX_QUERY_CACHE_ENTRIES = 240
-    private const val PUBLIC_CACHE_TTL_MS = 5 * 60_000L
-    private const val AUTH_CACHE_TTL_MS = 90_000L
-    private const val STALE_IF_ERROR_TTL_MS = 6 * 60 * 60_000L
+    private const val MAX_QUERY_CACHE_ENTRIES = 320
+    private const val MAX_DISK_CACHE_FILES = 360
+    private const val STATIC_CACHE_TTL_MS = 12L * 60 * 60_000L
+    private const val CATALOG_CACHE_TTL_MS = 20L * 60_000L
+    private const val AUTH_CACHE_TTL_MS = 120_000L
+    private const val STALE_IF_ERROR_TTL_MS = 7L * 24 * 60 * 60_000L
+
+    @Volatile
+    private var diskCacheDir: File? = null
+    private val diskWriteCount = AtomicInteger(0)
 
     private val cacheLock = Any()
-    private val queryCache = object : LinkedHashMap<String, CachedGraphQL>(256, 0.75f, true) {
+    private val queryCache = object : LinkedHashMap<String, CachedGraphQL>(320, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedGraphQL>?): Boolean {
             return size > MAX_QUERY_CACHE_ENTRIES
         }
@@ -506,6 +542,13 @@ object AniListClient {
     private val rateLimitResetEpochSec = AtomicLong(0L)
     private val rateLimitedUntilMs = AtomicLong(0L)
 
+    fun initDiskCache(cacheDir: File) {
+        val dir = File(cacheDir, "anilist_gql_cache_v1")
+        if (dir.isDirectory || dir.mkdirs()) {
+            diskCacheDir = dir
+        }
+    }
+
     val isRateLimited: Boolean
         get() = System.currentTimeMillis() < rateLimitedUntilMs.get()
 
@@ -520,26 +563,107 @@ object AniListClient {
         return "$authScope|$normalizedGql|$varsJson"
     }
 
-    private fun getCachedEntry(key: String): CachedGraphQL? = synchronized(cacheLock) {
-        queryCache[key]
+    private fun diskCacheFileFor(key: String): File? {
+        if (!key.startsWith("anon|")) return null // Never persist authenticated/private payloads unencrypted
+        val dir = diskCacheDir ?: return null
+        val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
+        val hex = digest.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        return File(dir, "$hex.json")
     }
 
-    private fun putCachedEntry(key: String, entry: CachedGraphQL) = synchronized(cacheLock) {
-        queryCache[key] = entry
+    private fun getCachedEntry(key: String): CachedGraphQL? {
+        synchronized(cacheLock) {
+            queryCache[key]?.let { return it }
+        }
+        val file = diskCacheFileFor(key)?.takeIf { it.isFile } ?: return null
+        val loaded = runCatching {
+            val obj = JSONObject(file.readText(Charsets.UTF_8))
+            val ts = obj.optLong("ts", 0L)
+            val ttl = obj.optLong("ttl", CATALOG_CACHE_TTL_MS)
+            val data = obj.optString("data", "")
+            if (ts <= 0L || data.isBlank()) return null
+            if (System.currentTimeMillis() - ts > STALE_IF_ERROR_TTL_MS) {
+                file.delete()
+                return null
+            }
+            CachedGraphQL(dataJson = data, storedAtMs = ts, freshTtlMs = ttl)
+        }.getOrNull() ?: return null
+        synchronized(cacheLock) {
+            queryCache[key] = loaded
+        }
+        return loaded
     }
 
-    private fun invalidateCacheAfterMutation() = synchronized(cacheLock) {
+    private fun putCachedEntry(key: String, entry: CachedGraphQL, persistToDisk: Boolean = true) {
+        synchronized(cacheLock) {
+            queryCache[key] = entry
+        }
+        if (!persistToDisk) return
+        val file = diskCacheFileFor(key) ?: return
+        runCatching {
+            val payload = JSONObject()
+                .put("ts", entry.storedAtMs)
+                .put("ttl", entry.freshTtlMs)
+                .put("data", entry.dataJson)
+                .toString()
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            tmp.writeText(payload, Charsets.UTF_8)
+            runCatching {
+                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            }.onFailure {
+                runCatching { Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING) }
+                    .onFailure { tmp.delete() }
+            }
+            if (diskWriteCount.incrementAndGet() % 24 == 0) {
+                pruneDiskCacheDir(file.parentFile)
+            }
+        }
+    }
+
+    private fun pruneDiskCacheDir(dir: File?) {
+        val files = dir?.listFiles { f -> f.isFile && f.name.endsWith(".json") } ?: return
+        if (files.size <= MAX_DISK_CACHE_FILES) return
+        val now = System.currentTimeMillis()
+        val remaining = mutableListOf<File>()
+        for (f in files) {
+            if (now - f.lastModified() > STALE_IF_ERROR_TTL_MS) {
+                runCatching { f.delete() }
+            } else {
+                remaining += f
+            }
+        }
+        if (remaining.size > MAX_DISK_CACHE_FILES) {
+            remaining.sortBy { it.lastModified() }
+            val excess = remaining.size - (MAX_DISK_CACHE_FILES - 60)
+            for (i in 0 until excess.coerceAtMost(remaining.size)) {
+                runCatching { remaining[i].delete() }
+            }
+        }
+    }
+
+    private fun invalidateCacheAfterMutation(scope: MutationScope = MutationScope.ALL, mediaId: Int? = null) = synchronized(cacheLock) {
         val it = queryCache.entries.iterator()
         while (it.hasNext()) {
             val k = it.next().key
-            if (k.startsWith("tok:") || k.contains("Activity") || k.contains("MediaList") || k.contains("Viewer")) {
-                it.remove()
+            val shouldDrop = when (scope) {
+                MutationScope.LIST -> k.startsWith("tok:") && (
+                    k.contains("MediaListCollection") ||
+                        k.contains("mediaListEntry") ||
+                        (mediaId != null && k.contains("\"id\":$mediaId"))
+                    )
+                MutationScope.SOCIAL -> k.contains("activities(") || k.contains("activityReplies(")
+                MutationScope.FOLLOW -> k.contains("User(") || k.contains("following(") || k.contains("followers(")
+                MutationScope.ALL -> k.startsWith("tok:") || k.contains("Activity") || k.contains("MediaList") || k.contains("Viewer")
             }
+            if (shouldDrop) it.remove()
         }
     }
 
     internal fun resetRateLimitAndCacheForTests() {
         synchronized(cacheLock) { queryCache.clear() }
+        dubCastCache.clear()
+        seasonContextCache.clear()
+        seasonNodeCache.clear()
         rateLimitRemaining.set(30)
         rateLimitResetEpochSec.set(0L)
         rateLimitedUntilMs.set(0L)
@@ -592,19 +716,19 @@ object AniListClient {
 
         val waitMs = pacerMutex.withLock {
             val current = System.currentTimeMillis()
-            val remaining = rateLimitRemaining.get()
-            val resetEpoch = rateLimitResetEpochSec.get()
             val nowSec = current / 1000L
+            val resetEpoch = rateLimitResetEpochSec.get()
+            if (resetEpoch > 0L && nowSec > resetEpoch + 1L) {
+                rateLimitRemaining.set(30)
+                rateLimitResetEpochSec.set(0L)
+            }
+            val remaining = rateLimitRemaining.updateAndGet { (it - 1).coerceAtLeast(0) }
+            val secsToReset = if (resetEpoch > nowSec) (resetEpoch - nowSec).coerceIn(2L, 65L) else 45L
             val targetGapMs = when {
-                remaining <= 3 -> {
-                    val secsToReset = (resetEpoch - nowSec).coerceIn(2L, 65L)
-                    ((secsToReset * 1000L) / remaining.coerceAtLeast(1)).coerceIn(1_800L, 3_500L)
-                }
-                remaining <= 10 -> {
-                    val secsToReset = (resetEpoch - nowSec).coerceIn(1L, 65L)
-                    ((secsToReset * 1000L) / remaining.coerceAtLeast(1)).coerceIn(450L, 2_200L)
-                }
-                else -> 150L
+                remaining <= 3 -> ((secsToReset * 1000L) / remaining.coerceAtLeast(1)).coerceIn(3_000L, 12_000L)
+                remaining <= 10 -> ((secsToReset * 1000L) / remaining).coerceIn(1_500L, 6_000L)
+                remaining <= 18 -> 950L
+                else -> 320L
             }
             val scheduledAt = maxOf(current, lastRequestAtMs + targetGapMs)
             lastRequestAtMs = scheduledAt
@@ -721,7 +845,11 @@ object AniListClient {
     private suspend fun query(
         gql: String,
         variables: Map<String, Any?> = emptyMap(),
-        token: String? = null
+        token: String? = null,
+        freshTtlMs: Long? = null,
+        forceRefresh: Boolean = false,
+        mutationScope: MutationScope = MutationScope.ALL,
+        mutationMediaId: Int? = null
     ): JSONObject {
         val varsJson = aniListVariables(variables)
         val isMutation = gql.trimStart().startsWith("mutation", ignoreCase = true)
@@ -733,7 +861,7 @@ object AniListClient {
                 isMutation = true,
                 staleFallback = null
             )
-            invalidateCacheAfterMutation()
+            invalidateCacheAfterMutation(mutationScope, mutationMediaId)
             return JSONObject(result.dataJson)
         }
 
@@ -742,7 +870,7 @@ object AniListClient {
         val cached = getCachedEntry(cacheKey)
         if (cached != null) {
             val ageMs = now - cached.storedAtMs
-            if (ageMs in 0L..cached.freshTtlMs) {
+            if (!forceRefresh && ageMs in 0L..cached.freshTtlMs) {
                 return JSONObject(cached.dataJson)
             }
             if (isRateLimited && ageMs in 0L..STALE_IF_ERROR_TTL_MS) {
@@ -751,7 +879,7 @@ object AniListClient {
         }
 
         val staleEntry = cached?.takeIf { (now - it.storedAtMs) in 0L..STALE_IF_ERROR_TTL_MS }
-        val freshTtlMs = if (token.isNullOrBlank()) PUBLIC_CACHE_TTL_MS else AUTH_CACHE_TTL_MS
+        val resolvedTtlMs = freshTtlMs ?: if (token.isNullOrBlank()) CATALOG_CACHE_TTL_MS else AUTH_CACHE_TTL_MS
 
         var ownedDeferred: CompletableDeferred<String>? = null
         val sharedDeferred = synchronized(inFlightLock) {
@@ -774,10 +902,10 @@ object AniListClient {
                     )
                     val completedAt = System.currentTimeMillis()
                     if (result.fromStaleFallback && staleEntry != null) {
-                        val graceTtl = ((completedAt - staleEntry.storedAtMs) + 30_000L).coerceAtMost(STALE_IF_ERROR_TTL_MS)
-                        putCachedEntry(cacheKey, staleEntry.copy(freshTtlMs = graceTtl))
+                        val graceTtl = ((completedAt - staleEntry.storedAtMs) + 45_000L).coerceAtMost(STALE_IF_ERROR_TTL_MS)
+                        putCachedEntry(cacheKey, staleEntry.copy(freshTtlMs = graceTtl), persistToDisk = false)
                     } else {
-                        putCachedEntry(cacheKey, CachedGraphQL(result.dataJson, completedAt, freshTtlMs))
+                        putCachedEntry(cacheKey, CachedGraphQL(result.dataJson, completedAt, resolvedTtlMs))
                     }
                     owned.complete(result.dataJson)
                 } catch (t: Throwable) {
@@ -929,7 +1057,7 @@ object AniListClient {
         )
     }
 
-    private fun mediaFields(includeDubCast: Boolean = true) = """
+    private fun mediaFields(includeDubCast: Boolean = true, includeListEntry: Boolean = true) = """
         id episodes format status season seasonYear meanScore averageScore isAdult siteUrl bannerImage
         startDate { year month day }
         title { userPreferred english romaji native }
@@ -942,13 +1070,18 @@ object AniListClient {
         genres
         tags { name rank isAdult isMediaSpoiler }
         description(asHtml: false)
-        mediaListEntry { id status score progress private notes updatedAt createdAt }
+        ${if (includeListEntry) "mediaListEntry { id status score progress private notes updatedAt createdAt }" else ""}
     """.trimIndent()
 
     private suspend fun hydrateDubCastMap(mediaIds: Collection<Int>): Map<Int, Boolean> {
-        if (isRateLimited || rateLimitRemaining.get() <= 12) return dubCastCache
+        if (isRateLimited || rateLimitRemaining.get() <= 15) return dubCastCache
         val uncached = mediaIds
-            .filter { it > 0 && !dubCastCache.containsKey(it) && !KnownDubRegistry.isKnownDub(it) }
+            .filter {
+                it > 0 &&
+                    !dubCastCache.containsKey(it) &&
+                    !KnownDubRegistry.isKnownDub(it) &&
+                    !KnownDubRegistry.hasCachedDecision(it)
+            }
             .distinct()
             .take(50)
         if (uncached.isNotEmpty()) {
@@ -966,7 +1099,8 @@ object AniListClient {
                       }
                     }
                     """.trimIndent(),
-                    mapOf("ids" to uncached)
+                    mapOf("ids" to uncached),
+                    freshTtlMs = STATIC_CACHE_TTL_MS
                 )
                 val arr = data.optJSONObject("Page")?.optJSONArray("media")
                 if (arr != null) {
@@ -1092,7 +1226,7 @@ object AniListClient {
         }
     }
 
-    private suspend fun fetchUserList(username: String, token: String?): JSONObject =
+    private suspend fun fetchUserList(username: String, token: String?, forceRefresh: Boolean = false): JSONObject =
         query("""
             query (${'$'}name: String) {
               MediaListCollection(userName: ${'$'}name, type: ANIME) {
@@ -1100,15 +1234,19 @@ object AniListClient {
                   name status isCustomList
                   entries {
                     id status score progress private notes updatedAt createdAt
-                    media { ${mediaFields(includeDubCast = false)} }
+                    media { ${mediaFields(includeDubCast = false, includeListEntry = false)} }
                   }
                 }
               }
             }
-        """, mapOf("name" to username), token)
+        """, mapOf("name" to username), token, freshTtlMs = AUTH_CACHE_TTL_MS, forceRefresh = forceRefresh)
 
-    suspend fun getUserListRawJson(username: String, token: String? = null): Pair<String, Map<String, List<AnimeMedia>>> {
-        val data = fetchUserList(username, token)
+    suspend fun getUserListRawJson(
+        username: String,
+        token: String? = null,
+        forceRefresh: Boolean = false
+    ): Pair<String, Map<String, List<AnimeMedia>>> {
+        val data = fetchUserList(username, token, forceRefresh = forceRefresh)
         val parsed = parseUserListJson(data)
         val allIds = parsed.values.asSequence().flatten().map { it.mediaId }.distinct().toList()
         val dubMap = hydrateDubCastMap(allIds)
@@ -1122,8 +1260,12 @@ object AniListClient {
         return Pair(data.toString(), hydrated)
     }
 
-    suspend fun getUserList(username: String, token: String? = null): Map<String, List<AnimeMedia>> =
-        parseUserListJson(fetchUserList(username, token))
+    suspend fun getUserList(
+        username: String,
+        token: String? = null,
+        forceRefresh: Boolean = false
+    ): Map<String, List<AnimeMedia>> =
+        parseUserListJson(fetchUserList(username, token, forceRefresh = forceRefresh))
 
     suspend fun getUserProfile(username: String, token: String? = null): AniListProfile? {
         return try {
@@ -1227,28 +1369,212 @@ object AniListClient {
                 isFollowing
               }
             }
-        """, mapOf("userId" to userId), token)
+        """, mapOf("userId" to userId), token, mutationScope = MutationScope.FOLLOW)
         return data.getJSONObject("ToggleFollow").optBoolean("isFollowing")
     }
 
-    suspend fun getTrending(perPage: Int = 18): List<AnimeMedia> {
+    suspend fun getTrending(perPage: Int = 18, forceRefresh: Boolean = false): List<AnimeMedia> {
         val data = query("""
             query {
               Page(page: 1, perPage: $perPage) {
-                media(type: ANIME, sort: [TRENDING_DESC, POPULARITY_DESC]) { ${mediaFields(includeDubCast = true)} }
+                media(type: ANIME, sort: [TRENDING_DESC, POPULARITY_DESC]) { ${mediaFields(includeDubCast = true, includeListEntry = false)} }
               }
             }
-        """)
+        """, freshTtlMs = CATALOG_CACHE_TTL_MS, forceRefresh = forceRefresh)
         return parsePageMedia(data)
     }
 
-    suspend fun getMediaDetail(mediaId: Int, token: String? = null): AnimeMedia {
-        val data = query("""
+    suspend fun getMediaDetail(mediaId: Int, token: String? = null, forceRefresh: Boolean = false): AnimeMedia {
+        val hasToken = !token.isNullOrBlank()
+        val data = query(
+            """
             query (${'$'}id: Int!) {
-              Media(id: ${'$'}id, type: ANIME) { ${mediaFields(includeDubCast = true)} }
+              Media(id: ${'$'}id, type: ANIME) { ${mediaFields(includeDubCast = true, includeListEntry = hasToken)} }
             }
-        """, mapOf("id" to mediaId), token)
+            """.trimIndent(),
+            mapOf("id" to mediaId),
+            token = token?.takeIf(String::isNotBlank),
+            freshTtlMs = if (hasToken) AUTH_CACHE_TTL_MS else STATIC_CACHE_TTL_MS,
+            forceRefresh = forceRefresh
+        )
         return mapMedia(data.getJSONObject("Media"))
+    }
+
+    /**
+     * Single public GraphQL query returning detail metadata, streaming episodes, full cast,
+     * and relations + recommendations ("More Like This") together — cutting Detail page AniList
+     * traffic from 6+ calls down to 1 (cached on disk for 12h with 7d stale-if-error fallback).
+     */
+    suspend fun getAnimeDetailBundle(mediaId: Int, forceRefresh: Boolean = false): AnimeDetailBundle {
+        val data = query(
+            """
+            query (${'$'}id: Int!) {
+              Media(id: ${'$'}id, type: ANIME) {
+                ${mediaFields(includeDubCast = false, includeListEntry = false)}
+                streamingEpisodes {
+                  title
+                  thumbnail
+                  url
+                  site
+                }
+                characters(sort: [ROLE, RELEVANCE], perPage: 25) {
+                  edges {
+                    role
+                    node {
+                      id
+                      name { full native }
+                      image { medium }
+                    }
+                    voiceActors {
+                      id
+                      name { full native }
+                      image { medium }
+                      languageV2
+                    }
+                  }
+                }
+                relations {
+                  edges {
+                    relationType
+                    node {
+                      type
+                      ${mediaFields(includeDubCast = false, includeListEntry = false)}
+                    }
+                  }
+                }
+                recommendations(sort: [RATING_DESC], perPage: 16) {
+                  nodes {
+                    mediaRecommendation {
+                      type
+                      ${mediaFields(includeDubCast = false, includeListEntry = false)}
+                    }
+                  }
+                }
+              }
+            }
+            """.trimIndent(),
+            mapOf("id" to mediaId),
+            token = null,
+            freshTtlMs = STATIC_CACHE_TTL_MS,
+            forceRefresh = forceRefresh
+        )
+
+        val mediaObj = data.getJSONObject("Media")
+        val cast = parseCastEdges(mediaObj.optJSONObject("characters")?.optJSONArray("edges"))
+        val hasEngVa = cast.any { it.englishVa != null }
+        dubCastCache[mediaId] = hasEngVa
+        if (hasEngVa) KnownDubRegistry.recordKnownDub(mediaId)
+
+        val baseMedia = mapMedia(mediaObj).let {
+            if (hasEngVa && !it.hasEnglishDubCast) it.copy(hasEnglishDubCast = true) else it
+        }
+        val streamingEpisodes = parseStreamingEpisodesArray(mediaObj.optJSONArray("streamingEpisodes"))
+        val similar = parseSimilarMedia(mediaObj, mediaId)
+        seedSeasonNodeFromMediaJson(mediaId, mediaObj)
+
+        return AnimeDetailBundle(
+            media = baseMedia,
+            streamingEpisodes = streamingEpisodes,
+            cast = cast,
+            similar = similar
+        )
+    }
+
+    /**
+     * Fetches lightweight authenticated personal overlay (user's list entry + Friends Watching)
+     * in 1 single auth query when tracking and social share the same account, or isolated per account.
+     */
+    suspend fun getAnimePersonalOverlay(
+        mediaId: Int,
+        trackingToken: String?,
+        socialToken: String?,
+        forceRefresh: Boolean = false
+    ): AnimePersonalOverlay {
+        val trackTok = trackingToken?.takeIf(String::isNotBlank)
+        val socTok = socialToken?.takeIf(String::isNotBlank)
+        if (trackTok == null && socTok == null) {
+            return AnimePersonalOverlay(listOverlay = null, friends = emptyList())
+        }
+        if (trackTok != null && trackTok == socTok) {
+            val data = query(
+                """
+                query (${'$'}id: Int!) {
+                  Media(id: ${'$'}id, type: ANIME) {
+                    id
+                    mediaListEntry { id status score progress private notes updatedAt createdAt }
+                  }
+                  friends: Page(page: 1, perPage: 15) {
+                    activities(mediaId: ${'$'}id, isFollowing: true, type_in: [ANIME_LIST], sort: ID_DESC) {
+                      ... on ListActivity {
+                        id userId status progress createdAt
+                        user { id name avatar { medium } }
+                      }
+                    }
+                  }
+                }
+                """.trimIndent(),
+                mapOf("id" to mediaId),
+                token = trackTok,
+                freshTtlMs = AUTH_CACHE_TTL_MS,
+                forceRefresh = forceRefresh
+            )
+            val entryObj = data.optJSONObject("Media")?.optJSONObject("mediaListEntry")
+            val friends = parseFriendActivities(data.optJSONObject("friends")?.optJSONArray("activities"))
+            return AnimePersonalOverlay(
+                listOverlay = parseListOverlay(entryObj),
+                friends = friends
+            )
+        }
+
+        val listOverlay = if (trackTok != null) {
+            val data = query(
+                """
+                query (${'$'}id: Int!) {
+                  Media(id: ${'$'}id, type: ANIME) {
+                    id
+                    mediaListEntry { id status score progress private notes updatedAt createdAt }
+                  }
+                }
+                """.trimIndent(),
+                mapOf("id" to mediaId),
+                token = trackTok,
+                freshTtlMs = AUTH_CACHE_TTL_MS,
+                forceRefresh = forceRefresh
+            )
+            parseListOverlay(data.optJSONObject("Media")?.optJSONObject("mediaListEntry"))
+        } else null
+
+        var friendsErr: Throwable? = null
+        val friends = if (socTok != null) {
+            try {
+                getFriendsMediaStatus(mediaId, socTok, forceRefresh = forceRefresh)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                friendsErr = e
+                emptyList()
+            }
+        } else emptyList()
+
+        return AnimePersonalOverlay(
+            listOverlay = listOverlay,
+            friends = friends,
+            friendsLoadError = friendsErr
+        )
+    }
+
+    private fun parseListOverlay(le: JSONObject?): AnimeListOverlay? {
+        if (le == null) return null
+        return AnimeListOverlay(
+            listEntryId = le.optInt("id").takeIf { it > 0 },
+            listStatus = le.optNullableString("status"),
+            progress = le.optInt("progress", 0),
+            score = le.optDouble("score").takeIf { it > 0 },
+            notes = le.optNullableString("notes"),
+            isPrivate = le.optBoolean("private", false),
+            updatedAt = le.optLong("updatedAt").takeIf { it > 0 },
+            createdAt = le.optLong("createdAt").takeIf { it > 0 }
+        )
     }
 
     internal suspend fun getAdultContentRatings(mediaIds: List<Int>, token: String?): Map<Int, Boolean> = buildMap {
@@ -1259,7 +1585,7 @@ object AniListClient {
                     media(id_in: ${'$'}ids, type: ANIME) { id isAdult genres }
                   }
                 }
-            """, mapOf("ids" to ids), token)
+            """, mapOf("ids" to ids), token = null, freshTtlMs = STATIC_CACHE_TTL_MS)
             val media = data.optJSONObject("Page")?.optJSONArray("media") ?: continue
             for (index in 0 until media.length()) {
                 val item = media.optJSONObject(index) ?: continue
@@ -1273,14 +1599,14 @@ object AniListClient {
         }
     }
 
-    suspend fun getSimulcastSchedule(perPage: Int = 20): List<AnimeMedia> {
+    suspend fun getSimulcastSchedule(perPage: Int = 20, forceRefresh: Boolean = false): List<AnimeMedia> {
         val data = query("""
             query {
               Page(page: 1, perPage: $perPage) {
-                media(type: ANIME, status: RELEASING, sort: [POPULARITY_DESC, TRENDING_DESC]) { ${mediaFields(includeDubCast = true)} }
+                media(type: ANIME, status: RELEASING, sort: [POPULARITY_DESC, TRENDING_DESC]) { ${mediaFields(includeDubCast = true, includeListEntry = false)} }
               }
             }
-        """)
+        """, freshTtlMs = CATALOG_CACHE_TTL_MS, forceRefresh = forceRefresh)
         return parsePageMedia(data).filter { it.nextEpisodeAt != null }
     }
 
@@ -1296,10 +1622,10 @@ object AniListClient {
             query (${'$'}search: String, ${'$'}page: Int, ${'$'}perPage: Int) {
               Page(page: ${'$'}page, perPage: ${'$'}perPage) {
                 pageInfo { total hasNextPage }
-                media(search: ${'$'}search, type: ANIME$adultFilter, sort: [SEARCH_MATCH, POPULARITY_DESC]) { ${mediaFields()} }
+                media(search: ${'$'}search, type: ANIME$adultFilter, sort: [SEARCH_MATCH, POPULARITY_DESC]) { ${mediaFields(includeDubCast = true, includeListEntry = false)} }
               }
             }
-        """, mapOf("search" to queryStr, "page" to page, "perPage" to perPage), token)
+        """, mapOf("search" to queryStr, "page" to page, "perPage" to perPage), token = null, freshTtlMs = CATALOG_CACHE_TTL_MS)
 
         val page0 = data.getJSONObject("Page")
         val info = page0.optJSONObject("pageInfo")
@@ -1310,69 +1636,93 @@ object AniListClient {
         )
     }
 
+    private data class SeasonNodeInfo(
+        val id: Int,
+        val format: String?,
+        val episodes: Int?,
+        val romaji: String?,
+        val english: String?,
+        val prequelId: Int?,
+        val sequelId: Int?
+    )
+
+    private val seriesFormats = setOf("TV", "TV_SHORT", "ONA", "OVA")
+    private val seasonNodeCache = ConcurrentHashMap<Int, SeasonNodeInfo>()
     private val seasonContextCache = ConcurrentHashMap<Int, AniListSeasonContext>()
+
+    private fun seedSeasonNodeFromMediaJson(mediaId: Int, m: JSONObject): SeasonNodeInfo {
+        val titleObj = m.optJSONObject("title")
+        val edges = m.optJSONObject("relations")?.optJSONArray("edges")
+        var prequelId: Int? = null
+        var sequelId: Int? = null
+        if (edges != null) {
+            for (i in 0 until edges.length()) {
+                val edge = edges.optJSONObject(i) ?: continue
+                val rel = edge.optNullableString("relationType")?.uppercase() ?: continue
+                val node = edge.optJSONObject("node") ?: continue
+                if (!node.optNullableString("type").equals("ANIME", ignoreCase = true)) continue
+                val fmt = node.optNullableString("format")?.uppercase()
+                val nId = node.optInt("id")
+                if (nId <= 0) continue
+                if (rel == "PREQUEL" && fmt in seriesFormats && prequelId == null) prequelId = nId
+                if (rel == "SEQUEL" && fmt in seriesFormats && sequelId == null) sequelId = nId
+            }
+        }
+        val info = SeasonNodeInfo(
+            id = mediaId,
+            format = m.optNullableString("format")?.uppercase(),
+            episodes = m.optInt("episodes").takeIf { it > 0 },
+            romaji = titleObj?.optNullableString("romaji"),
+            english = titleObj?.optNullableString("english"),
+            prequelId = prequelId,
+            sequelId = sequelId
+        )
+        seasonNodeCache[mediaId] = info
+        if (prequelId == null) {
+            val selfSpanned = inferSeasonsSpannedFromTitle(info.english, info.romaji)
+            val explicitSelfSeason = extractExplicitSeasonFromTitle(info.english, info.romaji)
+            seasonContextCache[mediaId] = AniListSeasonContext(
+                mediaId = mediaId,
+                inferredSeasonNumber = explicitSelfSeason ?: 1,
+                seasonsSpanned = selfSpanned,
+                prequelEpisodeOffset = 0,
+                rootPrequelMediaId = null,
+                directPrequelMediaId = null,
+                directSequelMediaId = sequelId,
+                totalEpisodes = info.episodes
+            )
+        }
+        return info
+    }
 
     internal suspend fun getSeasonContext(mediaId: Int): AniListSeasonContext {
         if (mediaId <= 0) return AniListSeasonContext(mediaId)
         seasonContextCache[mediaId]?.let { return it }
 
-        data class NodeInfo(
-            val id: Int,
-            val format: String?,
-            val episodes: Int?,
-            val romaji: String?,
-            val english: String?,
-            val prequelId: Int?,
-            val sequelId: Int?
-        )
-
-        val seriesFormats = setOf("TV", "TV_SHORT", "ONA", "OVA")
-        suspend fun fetchNode(id: Int): NodeInfo? = try {
-            val data = query("""
-                query (${'$'}id: Int!) {
-                  Media(id: ${'$'}id, type: ANIME) {
-                    id format episodes
-                    title { romaji english }
-                    relations {
-                      edges {
-                        relationType
-                        node { id type format episodes title { romaji english } }
+        suspend fun fetchNode(id: Int): SeasonNodeInfo? {
+            seasonNodeCache[id]?.let { return it }
+            return try {
+                val data = query("""
+                    query (${'$'}id: Int!) {
+                      Media(id: ${'$'}id, type: ANIME) {
+                        id format episodes
+                        title { romaji english }
+                        relations {
+                          edges {
+                            relationType
+                            node { id type format episodes title { romaji english } }
+                          }
+                        }
                       }
                     }
-                  }
-                }
-            """.trimIndent(), mapOf("id" to id))
-            val m = data.optJSONObject("Media") ?: return null
-            val titleObj = m.optJSONObject("title")
-            val edges = m.optJSONObject("relations")?.optJSONArray("edges")
-            var prequelId: Int? = null
-            var sequelId: Int? = null
-            if (edges != null) {
-                for (i in 0 until edges.length()) {
-                    val edge = edges.optJSONObject(i) ?: continue
-                    val rel = edge.optNullableString("relationType")?.uppercase() ?: continue
-                    val node = edge.optJSONObject("node") ?: continue
-                    if (!node.optNullableString("type").equals("ANIME", ignoreCase = true)) continue
-                    val fmt = node.optNullableString("format")?.uppercase()
-                    val nId = node.optInt("id")
-                    if (nId <= 0) continue
-                    if (rel == "PREQUEL" && fmt in seriesFormats && prequelId == null) prequelId = nId
-                    if (rel == "SEQUEL" && fmt in seriesFormats && sequelId == null) sequelId = nId
-                }
+                """.trimIndent(), mapOf("id" to id), token = null, freshTtlMs = STATIC_CACHE_TTL_MS)
+                val m = data.optJSONObject("Media") ?: return null
+                seedSeasonNodeFromMediaJson(id, m)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
             }
-            NodeInfo(
-                id = id,
-                format = m.optNullableString("format")?.uppercase(),
-                episodes = m.optInt("episodes").takeIf { it > 0 },
-                romaji = titleObj?.optNullableString("romaji"),
-                english = titleObj?.optNullableString("english"),
-                prequelId = prequelId,
-                sequelId = sequelId
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
         }
 
         val start = fetchNode(mediaId) ?: return AniListSeasonContext(mediaId)
@@ -1389,7 +1739,7 @@ object AniListClient {
             return ctx
         }
 
-        val chain = mutableListOf<NodeInfo>()
+        val chain = mutableListOf<SeasonNodeInfo>()
         val visited = hashSetOf(mediaId)
         var cursorId = start.prequelId
         while (cursorId != null && visited.add(cursorId) && chain.size < 6) {
@@ -1424,10 +1774,10 @@ object AniListClient {
         val data = query("""
             query (${'$'}genre: String, ${'$'}tag: String, ${'$'}perPage: Int) {
               Page(page: 1, perPage: ${'$'}perPage) {
-                media(type: ANIME, genre: ${'$'}genre, tag: ${'$'}tag, sort: [TRENDING_DESC, POPULARITY_DESC]) { ${mediaFields()} }
+                media(type: ANIME, genre: ${'$'}genre, tag: ${'$'}tag, sort: [TRENDING_DESC, POPULARITY_DESC]) { ${mediaFields(includeDubCast = true, includeListEntry = false)} }
               }
             }
-        """, mapOf("genre" to genre, "tag" to tag, "perPage" to perPage))
+        """, mapOf("genre" to genre, "tag" to tag, "perPage" to perPage), freshTtlMs = CATALOG_CACHE_TTL_MS)
         return parsePageMedia(data)
     }
 
@@ -1504,13 +1854,14 @@ object AniListClient {
     internal suspend fun browseHomeShelvesBatch(
         specs: List<HomeShelfQuerySpec>,
         perPage: Int = 25,
-        hideNsfwContent: Boolean = false
+        hideNsfwContent: Boolean = false,
+        forceRefresh: Boolean = false
     ): Map<String, List<AnimeMedia>> {
         if (specs.isEmpty()) return emptyMap()
         val allowedSorts = setOf("TRENDING_DESC", "POPULARITY_DESC", "SCORE_DESC", "FAVOURITES_DESC", "START_DATE_DESC")
         val allowedFormats = setOf("TV", "TV_SHORT", "MOVIE", "SPECIAL", "OVA", "ONA", "MUSIC")
         val allowedStatuses = setOf("FINISHED", "RELEASING", "NOT_YET_RELEASED")
-        val fields = mediaFields(includeDubCast = false)
+        val fields = mediaFields(includeDubCast = false, includeListEntry = false)
         val safePerPage = perPage.coerceIn(1, 50)
 
         val out = LinkedHashMap<String, List<AnimeMedia>>(specs.size)
@@ -1547,7 +1898,7 @@ object AniListClient {
 
             val header = if (varDecls.isEmpty()) "query" else "query (${varDecls.joinToString(", ")})"
             val gql = "$header {\n${bodyParts.joinToString("\n")}\n}"
-            val data = query(gql, vars)
+            val data = query(gql, vars, freshTtlMs = CATALOG_CACHE_TTL_MS, forceRefresh = forceRefresh)
             chunk.forEachIndexed { idx, spec ->
                 val pageObj = data.optJSONObject("s$idx")
                 val list = parseMediaArray(pageObj?.optJSONArray("media"))
@@ -1584,11 +1935,11 @@ object AniListClient {
             query (${'$'}perPage: Int) {
               Page(page: 1, perPage: ${'$'}perPage) {
                 media(type: ANIME, isAdult: true, genre: "Hentai", sort: [TRENDING_DESC, POPULARITY_DESC, SCORE_DESC]) {
-                  ${mediaFields(includeDubCast = false)}
+                  ${mediaFields(includeDubCast = false, includeListEntry = false)}
                 }
               }
             }
-        """.trimIndent(), mapOf("perPage" to perPage), token)
+        """.trimIndent(), mapOf("perPage" to perPage), token = null, freshTtlMs = CATALOG_CACHE_TTL_MS)
 
         for (item in parsePageMedia(data)) {
             if (seen.add(item.mediaId)) results += item
@@ -1596,7 +1947,7 @@ object AniListClient {
         return results.take(perPage)
     }
 
-    suspend fun getRecommendations(mediaIds: List<Int>): List<AnimeMedia> {
+    suspend fun getRecommendations(mediaIds: List<Int>, forceRefresh: Boolean = false): List<AnimeMedia> {
         if (mediaIds.isEmpty()) return emptyList()
         val ids = mediaIds.distinct().take(20)
         val data = query("""
@@ -1606,13 +1957,13 @@ object AniListClient {
                   id
                   recommendations(perPage: 10, sort: [RATING_DESC]) {
                     nodes {
-                      mediaRecommendation { ${mediaFields(includeDubCast = false)} }
+                      mediaRecommendation { ${mediaFields(includeDubCast = false, includeListEntry = false)} }
                     }
                   }
                 }
               }
             }
-        """, mapOf("ids" to ids))
+        """, mapOf("ids" to ids), token = null, freshTtlMs = CATALOG_CACHE_TTL_MS, forceRefresh = forceRefresh)
         val seen = mediaIds.toMutableSet()
         val results = mutableListOf<AnimeMedia>()
         val media = data.getJSONObject("Page").optJSONArray("media") ?: return emptyList()
@@ -1624,35 +1975,10 @@ object AniListClient {
                 if (!isMangaOrNovel(rec) && id > 0 && seen.add(id)) results += mapMedia(rec)
             }
         }
-        return hydrateDubCast(results.take(60))
+        return results.take(60)
     }
 
-    suspend fun getSimilarAnime(mediaId: Int): List<AnimeMedia> {
-        val data = query("""
-            query (${'$'}id: Int) {
-              Media(id: ${'$'}id, type: ANIME) {
-                relations {
-                  edges {
-                    relationType
-                    node {
-                      type
-                      ${mediaFields(includeDubCast = false)}
-                    }
-                  }
-                }
-                recommendations(sort: [RATING_DESC], perPage: 16) {
-                  nodes {
-                    mediaRecommendation {
-                      type
-                      ${mediaFields(includeDubCast = false)}
-                    }
-                  }
-                }
-              }
-            }
-        """, mapOf("id" to mediaId))
-
-        val media = data.optJSONObject("Media") ?: return emptyList()
+    private fun parseSimilarMedia(media: JSONObject, mediaId: Int): List<AnimeMedia> {
         val results = mutableListOf<AnimeMedia>()
         val seen = mutableSetOf<Int>()
 
@@ -1679,27 +2005,40 @@ object AniListClient {
                 }
             }
         }
-
-        return hydrateDubCast(results)
+        return results
     }
 
-    suspend fun getFriendsMediaStatus(mediaId: Int, token: String? = null): List<FriendAnimeStatus> {
-        val followingFilter = if (!token.isNullOrBlank()) ", isFollowing: true" else ""
+    suspend fun getSimilarAnime(mediaId: Int, forceRefresh: Boolean = false): List<AnimeMedia> {
         val data = query("""
-                query (${'$'}mediaId: Int!) {
-                  Page(page: 1, perPage: 15) {
-                    activities(mediaId: ${'$'}mediaId$followingFilter, type_in: [ANIME_LIST], sort: ID_DESC) {
-                      ... on ListActivity {
-                        id userId status progress createdAt
-                        user { id name avatar { medium } }
-                      }
+            query (${'$'}id: Int) {
+              Media(id: ${'$'}id, type: ANIME) {
+                relations {
+                  edges {
+                    relationType
+                    node {
+                      type
+                      ${mediaFields(includeDubCast = false, includeListEntry = false)}
                     }
                   }
                 }
-        """, mapOf("mediaId" to mediaId), token)
+                recommendations(sort: [RATING_DESC], perPage: 16) {
+                  nodes {
+                    mediaRecommendation {
+                      type
+                      ${mediaFields(includeDubCast = false, includeListEntry = false)}
+                    }
+                  }
+                }
+              }
+            }
+        """, mapOf("id" to mediaId), token = null, freshTtlMs = STATIC_CACHE_TTL_MS, forceRefresh = forceRefresh)
 
-        val pageObj = data.optJSONObject("Page") ?: return emptyList()
-        val arr = pageObj.optJSONArray("activities") ?: return emptyList()
+        val media = data.optJSONObject("Media") ?: return emptyList()
+        return parseSimilarMedia(media, mediaId)
+    }
+
+    private fun parseFriendActivities(arr: org.json.JSONArray?): List<FriendAnimeStatus> {
+        if (arr == null) return emptyList()
         val list = mutableListOf<FriendAnimeStatus>()
         val seenUsers = mutableSetOf<Int>()
 
@@ -1727,6 +2066,24 @@ object AniListClient {
         return list
     }
 
+    suspend fun getFriendsMediaStatus(mediaId: Int, token: String? = null, forceRefresh: Boolean = false): List<FriendAnimeStatus> {
+        val followingFilter = if (!token.isNullOrBlank()) ", isFollowing: true" else ""
+        val data = query("""
+                query (${'$'}mediaId: Int!) {
+                  Page(page: 1, perPage: 15) {
+                    activities(mediaId: ${'$'}mediaId$followingFilter, type_in: [ANIME_LIST], sort: ID_DESC) {
+                      ... on ListActivity {
+                        id userId status progress createdAt
+                        user { id name avatar { medium } }
+                      }
+                    }
+                  }
+                }
+        """, mapOf("mediaId" to mediaId), token, freshTtlMs = AUTH_CACHE_TTL_MS, forceRefresh = forceRefresh)
+
+        return parseFriendActivities(data.optJSONObject("Page")?.optJSONArray("activities"))
+    }
+
     suspend fun saveEntry(
         mediaId: Int, status: String?, progress: Int?,
         score: Double?, notes: String?, isPrivate: Boolean?,
@@ -1752,7 +2109,7 @@ object AniListClient {
                 media { ${mediaFields(includeDubCast = true)} }
               }
             }
-        """, vars, token)
+        """, vars, token, mutationScope = MutationScope.LIST, mutationMediaId = mediaId)
         val entry = data.getJSONObject("SaveMediaListEntry")
         return mapMedia(entry.getJSONObject("media"), entry)
     }
@@ -1760,7 +2117,7 @@ object AniListClient {
     suspend fun deleteEntry(entryId: Int, token: String): Boolean {
         val data = query("""
             mutation (${'$'}id: Int!) { DeleteMediaListEntry(id: ${'$'}id) { deleted } }
-        """, mapOf("id" to entryId), token)
+        """, mapOf("id" to entryId), token, mutationScope = MutationScope.LIST)
         return data.getJSONObject("DeleteMediaListEntry").optBoolean("deleted")
     }
 
@@ -1790,7 +2147,7 @@ object AniListClient {
                         user { name avatar { medium } }
                         media {
                           type
-                          ${mediaFields()}
+                          ${mediaFields(includeDubCast = false, includeListEntry = false)}
                         }
                       }
                     }
@@ -1878,7 +2235,7 @@ object AniListClient {
                 ... on ListActivity { isLiked likeCount }
               }
             }
-        """, mapOf("id" to activityId), token)
+        """, mapOf("id" to activityId), token, mutationScope = MutationScope.SOCIAL)
         val obj = data.getJSONObject("ToggleLikeV2")
         return Pair(obj.getBoolean("isLiked"), obj.getInt("likeCount"))
     }
@@ -1890,7 +2247,7 @@ object AniListClient {
                 ... on ActivityReply { isLiked likeCount }
               }
             }
-        """, mapOf("id" to replyId), token)
+        """, mapOf("id" to replyId), token, mutationScope = MutationScope.SOCIAL)
         val obj = data.getJSONObject("ToggleLikeV2")
         return Pair(obj.getBoolean("isLiked"), obj.getInt("likeCount"))
     }
@@ -1902,7 +2259,7 @@ object AniListClient {
                 deleted
               }
             }
-        """, mapOf("id" to activityId), token)
+        """, mapOf("id" to activityId), token, mutationScope = MutationScope.SOCIAL)
         return data.optJSONObject("DeleteActivity")?.optBoolean("deleted") == true
     }
 
@@ -1946,7 +2303,7 @@ object AniListClient {
                 user { name avatar { medium } }
               }
             }
-        """, mapOf("activityId" to activityId, "text" to text), token)
+        """, mapOf("activityId" to activityId, "text" to text), token, mutationScope = MutationScope.SOCIAL)
         val r = data.getJSONObject("SaveActivityReply")
         val u = r.optJSONObject("user")
         return ActivityReply(
@@ -1969,7 +2326,7 @@ object AniListClient {
                 user { name avatar { medium } }
               }
             }
-        """, mapOf("text" to text), token)
+        """, mapOf("text" to text), token, mutationScope = MutationScope.SOCIAL)
 
         val act = data.getJSONObject("SaveTextActivity")
         val userObj = act.optJSONObject("user")
@@ -1991,23 +2348,8 @@ object AniListClient {
         )
     }
 
-    suspend fun getStreamingEpisodes(mediaId: Int): List<StreamingEpisode> {
-        val data = query("""
-            query (${'$'}id: Int) {
-              Media(id: ${'$'}id, type: ANIME) {
-                streamingEpisodes {
-                  title
-                  thumbnail
-                  url
-                  site
-                }
-              }
-            }
-        """, mapOf("id" to mediaId))
-
-        val eps = data.optJSONObject("Media")?.optJSONArray("streamingEpisodes")
-            ?: return emptyList()
-
+    private fun parseStreamingEpisodesArray(eps: org.json.JSONArray?): List<StreamingEpisode> {
+        if (eps == null) return emptyList()
         val parsed = mutableListOf<StreamingEpisode>()
         val numRegex = Regex("Episode\\s*(\\d+)", RegexOption.IGNORE_CASE)
 
@@ -2030,32 +2372,25 @@ object AniListClient {
         return parsed.distinctBy { it.episodeNumber }.sortedBy { it.episodeNumber }
     }
 
-    suspend fun getCast(mediaId: Int, token: String? = null): List<CastMember> {
+    suspend fun getStreamingEpisodes(mediaId: Int): List<StreamingEpisode> {
         val data = query("""
             query (${'$'}id: Int) {
               Media(id: ${'$'}id, type: ANIME) {
-                characters(sort: [ROLE, RELEVANCE], perPage: 25) {
-                  edges {
-                    role
-                    node {
-                      id
-                      name { full native }
-                      image { medium }
-                    }
-                    voiceActors {
-                      id
-                      name { full native }
-                      image { medium }
-                      languageV2
-                    }
-                  }
+                streamingEpisodes {
+                  title
+                  thumbnail
+                  url
+                  site
                 }
               }
             }
-        """, mapOf("id" to mediaId), token)
+        """, mapOf("id" to mediaId), token = null, freshTtlMs = STATIC_CACHE_TTL_MS)
 
-        val media = data.optJSONObject("Media") ?: return emptyList()
-        val edges = media.optJSONObject("characters")?.optJSONArray("edges") ?: return emptyList()
+        return parseStreamingEpisodesArray(data.optJSONObject("Media")?.optJSONArray("streamingEpisodes"))
+    }
+
+    private fun parseCastEdges(edges: org.json.JSONArray?): List<CastMember> {
+        if (edges == null) return emptyList()
         val castList = mutableListOf<CastMember>()
 
         for (i in 0 until edges.length()) {
@@ -2106,6 +2441,34 @@ object AniListClient {
         return castList.distinctBy { it.characterId }
     }
 
+    suspend fun getCast(mediaId: Int, token: String? = null, forceRefresh: Boolean = false): List<CastMember> {
+        val data = query("""
+            query (${'$'}id: Int) {
+              Media(id: ${'$'}id, type: ANIME) {
+                characters(sort: [ROLE, RELEVANCE], perPage: 25) {
+                  edges {
+                    role
+                    node {
+                      id
+                      name { full native }
+                      image { medium }
+                    }
+                    voiceActors {
+                      id
+                      name { full native }
+                      image { medium }
+                      languageV2
+                    }
+                  }
+                }
+              }
+            }
+        """, mapOf("id" to mediaId), token = null, freshTtlMs = STATIC_CACHE_TTL_MS, forceRefresh = forceRefresh)
+
+        val media = data.optJSONObject("Media") ?: return emptyList()
+        return parseCastEdges(media.optJSONObject("characters")?.optJSONArray("edges"))
+    }
+
     suspend fun getStaffWorks(staffId: Int): StaffWorks? {
         val data = query("""
             query (${'$'}id: Int) {
@@ -2116,12 +2479,12 @@ object AniListClient {
                 languageV2
                 characterMedia(type: ANIME, sort: [POPULARITY_DESC], perPage: 25) {
                   nodes {
-                    ${mediaFields(includeDubCast = true)}
+                    ${mediaFields(includeDubCast = true, includeListEntry = false)}
                   }
                 }
               }
             }
-        """, mapOf("id" to staffId))
+        """, mapOf("id" to staffId), token = null, freshTtlMs = STATIC_CACHE_TTL_MS)
 
         val staff = data.optJSONObject("Staff") ?: return null
         val nameObj = staff.optJSONObject("name")

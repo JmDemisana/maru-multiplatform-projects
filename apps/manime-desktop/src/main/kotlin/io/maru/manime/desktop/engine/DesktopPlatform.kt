@@ -19,6 +19,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -164,6 +165,12 @@ object DesktopPlatform {
 
     @Volatile
     private var activeOAuthServer: HttpServer? = null
+    @Volatile
+    private var activeOAuthExecutor: java.util.concurrent.ExecutorService? = null
+
+    private val mediaKeyExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "NanamiMediaKeyDispatch").apply { isDaemon = true }
+    }
 
     private val mediaKeyHookRunning = AtomicBoolean(false)
     @Volatile
@@ -263,15 +270,15 @@ object DesktopPlatform {
                     if (nCode >= 0 && isKeyDown && info != null && isPlayerSessionActive()) {
                         when (info.vkCode) {
                             0xB3 -> { // VK_MEDIA_PLAY_PAUSE
-                                onPlayPauseMediaKey?.invoke()
+                                mediaKeyExecutor.execute { runCatching { onPlayPauseMediaKey?.invoke() } }
                                 return@LowLevelKeyboardProc WinDef.LRESULT(1)
                             }
                             0xB0 -> { // VK_MEDIA_NEXT_TRACK
-                                onNextMediaKey?.invoke()
+                                mediaKeyExecutor.execute { runCatching { onNextMediaKey?.invoke() } }
                                 return@LowLevelKeyboardProc WinDef.LRESULT(1)
                             }
                             0xB1 -> { // VK_MEDIA_PREV_TRACK
-                                onPrevMediaKey?.invoke()
+                                mediaKeyExecutor.execute { runCatching { onPrevMediaKey?.invoke() } }
                                 return@LowLevelKeyboardProc WinDef.LRESULT(1)
                             }
                         }
@@ -344,19 +351,26 @@ object DesktopPlatform {
         }.getOrNull()
     }
 
-    fun pickImageFile(): File? {
+    fun pickImageFile(): File? = pickImageFiles(allowMultiple = false).firstOrNull()
+
+    fun pickImageFiles(allowMultiple: Boolean = true): List<File> {
         return runCatching {
-            val dlg = FileDialog(null as Frame?, "Choose Image to Upload", FileDialog.LOAD).apply {
+            val dlg = FileDialog(null as Frame?, if (allowMultiple) "Choose Images to Upload" else "Choose Image to Upload", FileDialog.LOAD).apply {
+                isMultipleMode = allowMultiple
                 setFilenameFilter { _, name ->
                     val low = name.lowercase()
                     low.endsWith(".png") || low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".gif") || low.endsWith(".webp")
                 }
                 isVisible = true
             }
-            val dir = dlg.directory
-            val file = dlg.file
-            if (dir != null && file != null) File(dir, file) else null
-        }.getOrNull()
+            val selected = dlg.files?.filter { it.isFile }.orEmpty()
+            if (selected.isNotEmpty()) selected
+            else {
+                val dir = dlg.directory
+                val file = dlg.file
+                if (dir != null && file != null) listOf(File(dir, file)) else emptyList()
+            }
+        }.getOrDefault(emptyList())
     }
 
     suspend fun uploadImageToCatbox(file: File): String = withContext(Dispatchers.IO) {
@@ -385,6 +399,8 @@ object DesktopPlatform {
     fun cancelAniListOAuth() {
         runCatching { activeOAuthServer?.stop(0) }
         activeOAuthServer = null
+        runCatching { activeOAuthExecutor?.shutdownNow() }
+        activeOAuthExecutor = null
     }
 
     /**
@@ -401,7 +417,11 @@ object DesktopPlatform {
         val port = server.address.port
         val expectedState = "desktop_${port}_$nonce"
         activeOAuthServer = server
-        server.executor = Executors.newSingleThreadExecutor()
+        val oauthExec = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "NanamiOAuthCallback").apply { isDaemon = true }
+        }
+        activeOAuthExecutor = oauthExec
+        server.executor = oauthExec
         server.createContext("/oauth-callback") { ex ->
             val params = parseQueryParams(ex.requestURI.rawQuery.orEmpty())
             val code = params["code"].orEmpty()
@@ -436,7 +456,7 @@ object DesktopPlatform {
         openExternalUrl(authorizeUrl)
 
         try {
-            val code = deferred.await()
+            val code = withTimeout(180_000L) { deferred.await() }
             val token = AniListClient.exchangeAuthCode(code)
                 ?: error("Could not exchange AniList authorization code.")
             token

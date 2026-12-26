@@ -27,30 +27,40 @@ internal object NanamiUpdater {
 
     suspend fun checkStableUpdate(): NanamiRelease? = withContext(Dispatchers.IO) {
         val res = runCatching {
-            DesktopUpdater.checkForUpdate(DesktopBuildInfo.VERSION_NAME, rotatorChannel = false)
+            DesktopUpdater.checkForUpdate(
+                currentVersion = DesktopBuildInfo.VERSION_NAME,
+                rotatorChannel = false,
+                currentVersionCode = DesktopBuildInfo.VERSION_CODE
+            )
         }.getOrNull() ?: return@withContext null
         if (!res.available) return@withContext null
         NanamiRelease(
             tag = res.tag,
             version = res.version,
-            code = DesktopBuildInfo.VERSION_CODE + 1L,
+            code = res.versionCode.takeIf { it > 0L } ?: (DesktopBuildInfo.VERSION_CODE + 1L),
             sha256 = res.expectedSha256.orEmpty(),
-            bytes = 0L,
+            bytes = res.exeSize,
+            apkFileName = "NanamiAnime-latest-x64-setup.exe",
             downloadUrl = res.downloadUrl
         )
     }
 
     suspend fun checkRotatorUpdate(): NanamiRelease? = withContext(Dispatchers.IO) {
         val res = runCatching {
-            DesktopUpdater.checkForUpdate(DesktopBuildInfo.VERSION_NAME, rotatorChannel = true)
+            DesktopUpdater.checkForUpdate(
+                currentVersion = DesktopBuildInfo.VERSION_NAME,
+                rotatorChannel = true,
+                currentVersionCode = DesktopBuildInfo.VERSION_CODE
+            )
         }.getOrNull() ?: return@withContext null
         if (!res.available) return@withContext null
         NanamiRelease(
             tag = res.tag,
             version = res.version,
-            code = DesktopBuildInfo.VERSION_CODE + 1L,
+            code = res.versionCode.takeIf { it > 0L } ?: (DesktopBuildInfo.VERSION_CODE + 1L),
             sha256 = res.expectedSha256.orEmpty(),
-            bytes = 0L,
+            bytes = res.exeSize,
+            apkFileName = "NanamiAnime-rotator-x64-setup.exe",
             downloadUrl = res.downloadUrl
         )
     }

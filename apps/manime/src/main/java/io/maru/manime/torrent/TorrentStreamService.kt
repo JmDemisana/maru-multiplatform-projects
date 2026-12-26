@@ -724,9 +724,11 @@ class TorrentStreamService : Service() {
                             OfflineVault.update(
                                 appCtx,
                                 existing.copy(
-                                    failure = "Background download service was blocked. Open the app and tap Retry.",
-                                    statusText = null
-                                )
+                                    state = OfflineDownloadState.PAUSED,
+                                    failure = null,
+                                    statusText = "Paused in background · Open app to resume"
+                                ),
+                                forcePersistQueue = true
                             )
                         }
                     }
@@ -827,31 +829,38 @@ class TorrentStreamService : Service() {
                 }
             } catch (e: Exception) {
                 Log.w("TorrentStreamService", "Could not start offline download service", e)
-                val finalFile = OfflineVault.episodeFile(appCtx, mediaId, episodeNum)
-                OfflineVault.update(
-                    appCtx,
-                    OfflineEpisodeEntry(
-                        mediaId = mediaId,
-                        animeTitle = animeTitle,
-                        episodeNumber = episodeNum,
-                        episodeTitle = episodeTitle,
-                        coverUrl = coverUrl,
-                        thumbnailUrl = thumbnailUrl,
-                        audioType = primary.audioType,
-                        quality = primary.quality,
-                        vaultFilePath = finalFile.absolutePath,
-                        sizeBytes = 0,
-                        downloadedBytes = 0,
-                        progressPercent = 0,
-                        isCompleted = false,
-                        addedAt = System.currentTimeMillis(),
-                        failure = "Background download service was blocked. Open the app and tap Retry.",
-                        retryCandidatesJson = encodedCandidates,
-                        isAdultContent = isAdultContent,
-                        state = OfflineDownloadState.FAILED
-                    ),
-                    forcePersistQueue = true
-                )
+                synchronized(OfflineVault.lock) {
+                    val prev = OfflineVault.episodes.value.firstOrNull {
+                        it.mediaId == mediaId && it.episodeNumber == episodeNum && !it.isCompleted
+                    }
+                    val finalFile = OfflineVault.episodeFile(appCtx, mediaId, episodeNum)
+                    val isBackgroundBlocked = e is IllegalStateException || e is SecurityException
+                    OfflineVault.update(
+                        appCtx,
+                        OfflineEpisodeEntry(
+                            mediaId = mediaId,
+                            animeTitle = animeTitle,
+                            episodeNumber = episodeNum,
+                            episodeTitle = episodeTitle,
+                            coverUrl = coverUrl,
+                            thumbnailUrl = thumbnailUrl,
+                            audioType = primary.audioType,
+                            quality = primary.quality,
+                            vaultFilePath = finalFile.absolutePath,
+                            sizeBytes = prev?.sizeBytes ?: 0L,
+                            downloadedBytes = prev?.downloadedBytes ?: 0L,
+                            progressPercent = prev?.progressPercent ?: 0,
+                            isCompleted = false,
+                            addedAt = prev?.addedAt ?: System.currentTimeMillis(),
+                            failure = if (isBackgroundBlocked) null else "Couldn't start download service. Tap Retry.",
+                            statusText = if (isBackgroundBlocked) "Paused in background · Open app to resume" else null,
+                            retryCandidatesJson = encodedCandidates,
+                            isAdultContent = isAdultContent ?: prev?.isAdultContent,
+                            state = if (isBackgroundBlocked) OfflineDownloadState.PAUSED else OfflineDownloadState.FAILED
+                        ),
+                        forcePersistQueue = true
+                    )
+                }
             }
         }
 
@@ -1487,10 +1496,17 @@ class TorrentStreamService : Service() {
                         candidate.subtitles
                     } else {
                         runCatching {
+                            val snap = OfflineVault.getSeriesMetadata(context, mediaId)
+                            val snapMedia = snap?.media
+                            val isAdultTitle = (isAdultContent == true) ||
+                                (snapMedia != null && isExplicitAdultAnime(snapMedia.isAdult, snapMedia.genres))
                             CrunchyrollStreamEngine.fetchOpenSubtitles(
                                 anilistId = mediaId,
-                                animeTitle = animeTitle,
-                                episodeNum = episodeNum
+                                animeTitle = snapMedia?.title ?: animeTitle,
+                                episodeNum = episodeNum,
+                                isMovie = snapMedia?.format.equals("MOVIE", ignoreCase = true),
+                                candidateTitles = snapMedia?.candidateTitlesForStream.orEmpty(),
+                                isAdult = isAdultTitle
                             ).map { SubtitleTrack(url = it.url, language = it.langCode) }
                         }.getOrDefault(emptyList())
                     }
@@ -2024,14 +2040,14 @@ class TorrentStreamService : Service() {
     private fun localHttpServerPort(): Int = synchronized(socketLock) {
         serverSocket?.let { if (!it.isClosed) return@synchronized it.localPort }
         check(serviceScope.isActive) { "Playback service is stopping" }
-        val server = ServerSocket(0, 16)
+        val server = ServerSocket(0, 16, InetAddress.getLoopbackAddress())
         serverSocket = server
         serviceScope.launch {
             try {
                 while (isActive && !server.isClosed) {
                     val socket = server.accept()
                     val remoteAddr = socket.inetAddress
-                    val allowedPeer = remoteAddr != null && (remoteAddr.isLoopbackAddress || remoteAddr.isSiteLocalAddress)
+                    val allowedPeer = remoteAddr != null && remoteAddr.isLoopbackAddress
                     clientSockets.add(socket)
                     if (isActive && allowedPeer) handleClientSocket(socket) else closeClientSocket(socket)
                 }

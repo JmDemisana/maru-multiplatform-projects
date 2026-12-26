@@ -61,13 +61,16 @@ fun <I, O> rememberLauncherForActivityResult(
                     (latestOnResult as (Boolean) -> Unit)(true)
                 }
                 is ActivityResultContracts.PickVisualMedia -> {
-                    val file = DesktopPlatform.pickImageFile()
-                    (latestOnResult as (Uri?) -> Unit)(file?.let { Uri.fromFile(it) })
+                    javax.swing.SwingUtilities.invokeLater {
+                        val file = DesktopPlatform.pickImageFile()
+                        (latestOnResult as (Uri?) -> Unit)(file?.let { Uri.fromFile(it) })
+                    }
                 }
                 is ActivityResultContracts.PickMultipleVisualMedia -> {
-                    val file = DesktopPlatform.pickImageFile()
-                    val list = if (file != null) listOf(Uri.fromFile(file)) else emptyList()
-                    (latestOnResult as (List<Uri>) -> Unit)(list)
+                    javax.swing.SwingUtilities.invokeLater {
+                        val files = DesktopPlatform.pickImageFiles(allowMultiple = true)
+                        (latestOnResult as (List<Uri>) -> Unit)(files.map { Uri.fromFile(it) })
+                    }
                 }
                 else -> {}
             }

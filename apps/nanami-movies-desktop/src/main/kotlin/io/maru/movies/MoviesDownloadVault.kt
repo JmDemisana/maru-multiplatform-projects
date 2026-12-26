@@ -7,6 +7,7 @@ import android.util.Log
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import io.maru.manime.cast.NanamiCastSubtitleHelper
+import io.maru.manime.extensions.StremioAddonClient
 import io.maru.manime.extensions.StremioStreamResult
 import io.maru.manime.torrent.PieceDemand
 import io.maru.manime.torrent.bytesInCurrentPiece
@@ -241,6 +242,13 @@ internal object MoviesDownloadVault {
             if (loaded) return@synchronized false
             loadLocked(appCtx)
             entries.value.any { it.state == MovieDownloadState.QUEUED }
+        }
+        runCatching {
+            val activeId = activeLiveSession.get()?.id
+            val liveRoot = File(appCtx.cacheDir, "live_movies_cache")
+            liveRoot.listFiles()?.forEach { child ->
+                if (child.name != activeId) runCatching { child.deleteRecursively() }
+            }
         }
         if (hasPending) kickQueueWorker(appCtx)
     }
@@ -682,26 +690,63 @@ internal object MoviesDownloadVault {
 
     private suspend fun processDownloadItem(appCtx: Context, item: MovieDownload) {
         try {
-            val sources = findMovieSources(item.title, item.episode, context = appCtx)
+            val sources = findMovieSources(
+                title = item.title,
+                episode = item.episode,
+                context = appCtx,
+                preferredQuality = MoviesPreferences.preferredQuality(appCtx)
+            )
             if (sources.isEmpty()) {
                 failItem(appCtx, item, "No downloadable sources found.")
                 return
             }
+            val knownEpisodes = item.title.episodes.ifEmpty { episodeContextCache[item.title.imdbId].orEmpty() }
             val stagingDir = itemStagingDir(appCtx, item.key)
-            for (src in sources.take(4)) {
+            for ((srcIdx, src) in sources.take(5).withIndex()) {
                 if (!isCurrent(item)) return
                 val directUrl = src.httpUri()?.toString()
                 val magnet = src.magnetUri()
                 val downloadedFile = runCatching {
                     when {
-                        !directUrl.isNullOrBlank() -> downloadDirectHttp(item, directUrl, stagingDir)
+                        !directUrl.isNullOrBlank() -> downloadDirectHttp(item, src, srcIdx, directUrl, stagingDir)
                         !magnet.isNullOrBlank() -> downloadTorrent(appCtx, item, magnet, src.fileIdx, stagingDir)
                         else -> null
                     }
                 }.getOrNull()
 
-                if (downloadedFile != null && downloadedFile.isFile && downloadedFile.length() > 1024L && isCurrent(item)) {
-                    finishItem(appCtx, item, downloadedFile)
+                if (downloadedFile != null && downloadedFile.isFile && downloadedFile.length() >= 64L * 1024L && isCurrent(item)) {
+                    val rawCov = detectMultiEpisodeCoverage(src, item.episode, knownEpisodes)
+                    val coverage = when {
+                        rawCov != null && item.episode != null && rawCov.segmentLabel.isNullOrBlank() ->
+                            MoviesSeasonPairingResolver.cachedCoverageForFile(item.title.imdbId, item.episode.season, rawCov.fileEpisodes)
+                                ?: rawCov
+                        rawCov != null -> rawCov
+                        item.episode != null ->
+                            detectSingleSlotRemap(sources, item.episode, knownEpisodes)
+                                ?: MoviesSeasonPairingResolver.cachedCoverageForAnchor(item.title.imdbId, item.episode.season, item.episode.episode)
+                                    ?.takeIf { it.isRemapped }
+                        else -> null
+                    }
+                    val segmentThumb = coverage?.takeIf { it.isRemapped }?.episodes?.firstOrNull()?.let { firstEpNum ->
+                        knownEpisodes.firstOrNull { it.season == item.episode?.season && it.episode == firstEpNum }?.thumbnail
+                    }
+                    val savedFile = finishItem(
+                        context = appCtx,
+                        item = item,
+                        source = downloadedFile,
+                        coveredEpisodes = coverage?.episodes.orEmpty(),
+                        segmentLabel = coverage?.segmentLabel,
+                        segmentThumbnail = segmentThumb,
+                        sourceKey = streamDedupKey(src)
+                    )
+                    if (savedFile != null) {
+                        runCatching {
+                            val subs = findMovieSubtitles(item.title, item.episode)
+                            if (subs.isNotEmpty()) {
+                                NanamiCastSubtitleHelper.saveDownloadedSubtitles(savedFile, subs)
+                            }
+                        }
+                    }
                     return
                 }
             }
@@ -715,17 +760,32 @@ internal object MoviesDownloadVault {
         }
     }
 
-    private fun downloadDirectHttp(item: MovieDownload, url: String, stagingDir: File): File? {
+    private fun downloadDirectHttp(
+        item: MovieDownload,
+        src: StremioStreamResult,
+        srcIdx: Int,
+        url: String,
+        stagingDir: File
+    ): File? {
         val ext = url.substringBefore('?').substringAfterLast('.', "mp4").lowercase().takeIf { it in extensions } ?: "mp4"
-        val partFile = File(stagingDir, "video.$ext.part")
+        val partFile = File(stagingDir, "video_${srcIdx}_${url.hashCode().toUInt().toString(16)}.$ext.part")
         val existing = if (partFile.isFile) partFile.length() else 0L
-        val reqBuilder = Request.Builder().url(url)
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("User-Agent", StremioAddonClient.BROWSER_UA)
+            .apply { src.headers.forEach { (k, v) -> header(k, v) } }
         if (existing > 0L) reqBuilder.header("Range", "bytes=$existing-")
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful && resp.code != 206) return null
+            val contentType = resp.header("Content-Type").orEmpty().lowercase()
+            if (contentType.startsWith("text/") || contentType.contains("html") || contentType.contains("json") || contentType.contains("xml")) {
+                runCatching { partFile.delete() }
+                return null
+            }
             val append = resp.code == 206 && existing > 0L
             val body = resp.body ?: return null
-            val total = if (append) existing + body.contentLength().coerceAtLeast(0L) else body.contentLength().coerceAtLeast(0L)
+            val contentLen = body.contentLength()
+            val total = if (contentLen > 0L) (if (append) existing + contentLen else contentLen) else 0L
             var written = if (append) existing else 0L
             var lastTick = System.currentTimeMillis()
             var bytesSinceTick = 0L
@@ -749,6 +809,10 @@ internal object MoviesDownloadVault {
                 }
             }
             if (!isCurrent(item)) return null
+            if (written < 64L * 1024L || (total > 0L && written < total)) {
+                if (written < 64L * 1024L) runCatching { partFile.delete() }
+                return null
+            }
             return partFile
         }
     }
@@ -762,6 +826,7 @@ internal object MoviesDownloadVault {
     ): File? {
         ensureLibTorrentLoaded(appCtx)
         var nativeSession: SessionManager? = null
+        var stopped = false
         return try {
             val session = SessionManager().also { nativeSession = it; it.start() }
             val handle = addLiveTorrent(session, magnetUri, stagingDir)
@@ -771,6 +836,9 @@ internal object MoviesDownloadVault {
             val relPath = files.filePath(targetIdx)
             val expectedBytes = files.fileSize(targetIdx)
             val videoFile = File(stagingDir, relPath)
+            require(videoFile.canonicalPath.startsWith(stagingDir.canonicalPath + File.separator)) {
+                "Unsafe torrent file path"
+            }
             selectLiveFile(handle, tInfo.numFiles(), targetIdx)
             handle.unsetFlags(TorrentFlags.UPLOAD_MODE)
 
@@ -787,13 +855,16 @@ internal object MoviesDownloadVault {
                     MovieDownloadProgress(done, wanted, speed, peers)
                 )
                 if (wanted > 0L && done >= wanted && videoFile.isFile && videoFile.length() >= expectedBytes) {
+                    runCatching { session.stop() }
+                    stopped = true
+                    delay(150L)
                     return videoFile
                 }
                 delay(650L)
             }
             null
         } finally {
-            runCatching { nativeSession?.stop() }
+            if (!stopped) runCatching { nativeSession?.stop() }
         }
     }
 
@@ -806,21 +877,33 @@ internal object MoviesDownloadVault {
         }
     }
 
-    private fun finishItem(context: Context, item: MovieDownload, source: File) {
+    private fun finishItem(
+        context: Context,
+        item: MovieDownload,
+        source: File,
+        coveredEpisodes: List<Int> = emptyList(),
+        segmentLabel: String? = null,
+        segmentThumbnail: String? = null,
+        sourceKey: String? = null
+    ): File? {
         synchronized(lock) {
-            if (!isCurrent(item)) return
+            if (!isCurrent(item)) return null
             val cleanExt = source.name.removeSuffix(".part").substringAfterLast('.', "").lowercase()
             val ext = cleanExt.takeIf { it in extensions } ?: "mp4"
             val size = source.length()
-            if (!source.isFile || size <= 0L) return
+            if (!source.isFile || size <= 0L) return null
             val complete = item.copy(
                 state = MovieDownloadState.COMPLETE,
                 message = null,
                 fileExtension = ext,
                 progress = MovieDownloadProgress(size, size),
-                attempt = null
+                attempt = null,
+                coveredEpisodes = coveredEpisodes.ifEmpty { item.coveredEpisodes },
+                segmentLabel = segmentLabel ?: item.segmentLabel,
+                segmentThumbnail = segmentThumbnail ?: item.segmentThumbnail,
+                sourceKey = sourceKey ?: item.sourceKey
             )
-            val dest = destination(context, complete) ?: return
+            val dest = destination(context, complete) ?: return null
             dest.parentFile?.mkdirs()
             runCatching {
                 Files.move(source.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
@@ -829,6 +912,7 @@ internal object MoviesDownloadVault {
             }
             itemStagingDir(context, item.key).deleteRecursively()
             replaceLocked(context, complete)
+            return dest
         }
     }
 

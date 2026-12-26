@@ -350,6 +350,7 @@ fun DashboardScreen(
                     status = shelf.status
                 )
             }
+            val forceRefresh = shelvesRefreshTick > 0
             specs.chunked(6).forEachIndexed { idx, chunk ->
                 if (idx > 0) delay(150)
                 val fetched = withContext(Dispatchers.IO) {
@@ -357,7 +358,8 @@ fun DashboardScreen(
                         AniListClient.browseHomeShelvesBatch(
                             specs = chunk,
                             perPage = 25,
-                            hideNsfwContent = hideNsfwContent
+                            hideNsfwContent = hideNsfwContent,
+                            forceRefresh = forceRefresh
                         )
                     } catch (e: CancellationException) {
                         throw e
@@ -393,7 +395,7 @@ fun DashboardScreen(
         }
         val recs = withContext(Dispatchers.IO) {
             try {
-                AniListClient.getRecommendations(seeds)
+                AniListClient.getRecommendations(seeds, forceRefresh = shelvesRefreshTick > 0)
                     .filterNsfw(hideNsfwContent)
                     .filter { it.mediaId !in seeds }
                     .distinctBy(AnimeMedia::mediaId)

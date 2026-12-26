@@ -80,7 +80,22 @@ internal class MoviesDesktopPlaybackController(
     private var streamForwardJob: Job? = null
     private var monitorJob: Job? = null
     private var clipExportJob: Job? = null
+    private var advisoryHideJob: Job? = null
+    private var metadataJob: Job? = null
     private var slowBufferStartMs: Long = 0L
+    private val attemptedSourceKeys = LinkedHashSet<String>()
+    private var lastAutoSkippedIntroKey: String? = null
+    private var lastHandledMpvErrorKey: String? = null
+
+    private fun sourceKey(src: StremioStreamResult): String =
+        streamDedupKey(src) ?: "${src.infoHash ?: src.url.orEmpty()}|${src.fileIdx ?: -1}"
+
+    private fun activeCoverageFor(cur: MovieWatchSessionState): MultiEpisodeCoverage? {
+        val ep = cur.currentEpisode ?: return null
+        return detectMultiEpisodeCoverage(cur.selectedStream, ep, cur.episodes)
+            ?: MoviesDownloadVault.downloadCoverage(cur.title, ep)
+            ?: MoviesSeasonPairingResolver.cachedCoverageForAnchor(cur.title.imdbId, ep.season, ep.episode)
+    }
 
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
         when (key) {
@@ -115,9 +130,14 @@ internal class MoviesDesktopPlaybackController(
         resolveJob?.cancel()
         streamForwardJob?.cancel()
         clipExportJob?.cancel()
+        advisoryHideJob?.cancel()
+        metadataJob?.cancel()
         MoviesDownloadVault.stopLiveStream()
         mpv.stopMedia()
         slowBufferStartMs = System.currentTimeMillis()
+        attemptedSourceKeys.clear()
+        lastAutoSkippedIntroKey = null
+        lastHandledMpvErrorKey = null
 
         val episodes = title.episodes.filter { it.available && (it.season > 0 || episode?.season == 0) }
         val offlineFile = offlineOverride?.takeIf(File::isFile) ?: MoviesDownloadVault.completedFile(context, title, episode)
@@ -146,20 +166,22 @@ internal class MoviesDesktopPlaybackController(
             theaterEpisodesOpen = false
         )
 
-        scope.launch {
+        advisoryHideJob = scope.launch {
             delay(6_000L)
             _session.update { it?.copy(showAdvisory = false) }
         }
 
-        // Fetch IntroDB skip segments & OpenSubtitles in parallel
-        scope.launch(Dispatchers.IO) {
+        // Fetch IntroDB skip segments (and OpenSubtitles when streaming online)
+        metadataJob = scope.launch(Dispatchers.IO) {
             val segs = runCatching { findMovieSegments(title, episode) }.getOrDefault(emptyList())
             _session.update { cur ->
                 if (cur?.title?.ref == title.ref && cur.currentEpisode?.id == episode?.id) cur.copy(segments = segs)
                 else cur
             }
         }
-        fetchExternalSubtitles(autoAttach = false)
+        if (offlineFile == null) {
+            fetchExternalSubtitles(autoAttach = false)
+        }
 
         resolveJob = scope.launch {
             val speed = playerPrefs.getFloat("speed", 1f).coerceIn(0.5f, 2f).toDouble()
@@ -216,10 +238,21 @@ internal class MoviesDesktopPlaybackController(
         scope.launch { playSource(source, startSec = pos) }
     }
 
+    private fun tryFallbackNextSource(): Boolean {
+        val cur = _session.value ?: return false
+        if (cur.isOfflineFile) return false
+        val next = cur.streams.firstOrNull { sourceKey(it) !in attemptedSourceKeys } ?: return false
+        val resumeSec = mpvState.value.positionSec.takeIf { it > 1.0 } ?: 0.0
+        DesktopToastBus.emit("Source failed, switching to backup source...")
+        scope.launch { playSource(next, startSec = resumeSec) }
+        return true
+    }
+
     private suspend fun playSource(source: StremioStreamResult, startSec: Double) {
         streamForwardJob?.cancel()
         MoviesDownloadVault.stopLiveStream()
         slowBufferStartMs = System.currentTimeMillis()
+        attemptedSourceKeys.add(sourceKey(source))
 
         val speed = playerPrefs.getFloat("speed", 1f).coerceIn(0.5f, 2f).toDouble()
         val subScale = playerPrefs.getFloat("subtitle_size", 1f).coerceIn(0.75f, 1.5f)
@@ -240,6 +273,7 @@ internal class MoviesDesktopPlaybackController(
         if (!directHttp.isNullOrBlank()) {
             mpv.loadMedia(
                 url = directHttp,
+                headers = source.headers,
                 startSec = startSec,
                 volume = 100,
                 muted = false,
@@ -252,7 +286,9 @@ internal class MoviesDesktopPlaybackController(
 
         val magnet = source.magnetUri()
         if (magnet.isNullOrBlank()) {
-            _session.update { it?.copy(resolveError = "This source could not be opened. Try switching sources.") }
+            if (!tryFallbackNextSource()) {
+                _session.update { it?.copy(resolveError = "This source could not be opened. Try switching sources.") }
+            }
             return
         }
         val cur = _session.value ?: return
@@ -267,7 +303,9 @@ internal class MoviesDesktopPlaybackController(
             MoviesDownloadVault.streamStatus.collect { st ->
                 if (st.requestId != reqId) return@collect
                 if (st.error != null) {
-                    _session.update { it?.copy(resolveError = st.error) }
+                    if (!tryFallbackNextSource()) {
+                        _session.update { it?.copy(resolveError = st.error) }
+                    }
                     cancel()
                     return@collect
                 }
@@ -321,11 +359,31 @@ internal class MoviesDesktopPlaybackController(
         startPlayback(cur.title, episode)
     }
 
+    private fun episodeStepOrder(cur: MovieWatchSessionState): List<MovieEpisode> {
+        val bySeason = cur.episodes.groupBy { it.season }.toSortedMap()
+        return buildList {
+            for ((season, eps) in bySeason) {
+                val groups = MoviesSeasonPairingResolver.cachedGroups(cur.title.imdbId, season, eps)
+                if (groups.isNotEmpty()) {
+                    groups.forEach { add(it.playEpisode) }
+                } else {
+                    addAll(eps)
+                }
+            }
+        }
+    }
+
     fun playNextEpisode(): Boolean {
         val cur = _session.value ?: return false
         val ep = cur.currentEpisode ?: return false
-        val idx = cur.episodes.indexOfFirst { it.id == ep.id }
-        val next = cur.episodes.getOrNull(idx + 1) ?: return false
+        val ordered = episodeStepOrder(cur)
+        val curCoverage = activeCoverageFor(cur)
+        val curSlotIdx = ordered.indexOfFirst { item ->
+            item.id == ep.id || (curCoverage != null && item.season == ep.season && item.episode in curCoverage.episodes)
+        }
+        val next = if (curSlotIdx >= 0) ordered.getOrNull(curSlotIdx + 1)
+        else cur.episodes.getOrNull(cur.episodes.indexOfFirst { it.id == ep.id } + 1)
+        if (next == null) return false
         switchEpisode(next)
         return true
     }
@@ -333,8 +391,14 @@ internal class MoviesDesktopPlaybackController(
     fun playPreviousEpisode(): Boolean {
         val cur = _session.value ?: return false
         val ep = cur.currentEpisode ?: return false
-        val idx = cur.episodes.indexOfFirst { it.id == ep.id }
-        val prev = cur.episodes.getOrNull(idx - 1) ?: return false
+        val ordered = episodeStepOrder(cur)
+        val curCoverage = activeCoverageFor(cur)
+        val curSlotIdx = ordered.indexOfFirst { item ->
+            item.id == ep.id || (curCoverage != null && item.season == ep.season && item.episode in curCoverage.episodes)
+        }
+        val prev = if (curSlotIdx >= 0) ordered.getOrNull(curSlotIdx - 1)
+        else cur.episodes.getOrNull(cur.episodes.indexOfFirst { it.id == ep.id } - 1)
+        if (prev == null) return false
         switchEpisode(prev)
         return true
     }
@@ -426,6 +490,7 @@ internal class MoviesDesktopPlaybackController(
         val activeSub = if (cur.clipBurnSubtitles) mpvState.value.subTracks.firstOrNull { it.selected } else null
         val subTrackId = activeSub?.takeIf { !it.external }?.id
         val externalSubPath = activeSub?.takeIf { it.external }?.externalFilename
+        val selectedAudioTrackId = mpvState.value.audioTracks.firstOrNull { it.selected }?.id
         if (!mpvState.value.paused) mpv.setPaused(true)
 
         clipExportJob?.cancel()
@@ -436,7 +501,8 @@ internal class MoviesDesktopPlaybackController(
                 startSec = cur.clipStartMs / 1000.0,
                 endSec = cur.clipEndMs / 1000.0,
                 burnSubTrackId = subTrackId,
-                externalSubtitlePath = externalSubPath
+                externalSubtitlePath = externalSubPath,
+                audioTrackId = selectedAudioTrackId
             ) { pct ->
                 _session.update { it?.copy(clipProgressPct = pct, clipStatusMessage = "Encoding MP4 ($pct%)...") }
             }
@@ -531,6 +597,8 @@ internal class MoviesDesktopPlaybackController(
         resolveJob?.cancel()
         streamForwardJob?.cancel()
         clipExportJob?.cancel()
+        advisoryHideJob?.cancel()
+        metadataJob?.cancel()
         MoviesDownloadVault.stopLiveStream()
         mpv.stopMedia()
         _session.value = null
@@ -555,8 +623,20 @@ internal class MoviesDesktopPlaybackController(
             allowCompletion = report
         )
         if (progress != null) {
-            onProgressRecorded(progress, report && progress.completed && !cur.progressSyncedForItem)
+            val shouldSync = report && progress.completed && !cur.progressSyncedForItem
+            onProgressRecorded(progress, shouldSync)
             if (progress.completed) {
+                val curEp = cur.currentEpisode
+                val cov = activeCoverageFor(cur)
+                if (curEp != null && cov != null && cov.episodes.size >= 2) {
+                    val siblingEps = cur.episodes.filter {
+                        it.season == curEp.season && it.episode in cov.episodes && it.id != curEp.id
+                    }
+                    for (sibling in siblingEps) {
+                        val siblingProg = library.markWatched(cur.title.ref, sibling, true)
+                        onProgressRecorded(siblingProg, shouldSync)
+                    }
+                }
                 _session.update { it?.copy(progressSyncedForItem = true) }
             }
         }
@@ -584,6 +664,17 @@ internal class MoviesDesktopPlaybackController(
                     saveCurrentPosition()
                 }
 
+                // Auto-fallback to next untried source if mpv reports an error
+                if (st.error != null && !cur.isOfflineFile && cur.resolveError == null) {
+                    val errKey = "${cur.title.ref}:${cur.currentEpisode?.id}:${cur.selectedStream?.let(::sourceKey)}:${st.error}"
+                    if (lastHandledMpvErrorKey != errKey) {
+                        lastHandledMpvErrorKey = errKey
+                        if (!tryFallbackNextSource()) {
+                            _session.update { it?.copy(resolveError = st.error) }
+                        }
+                    }
+                }
+
                 // Slow buffering detection -> below-controls "Download Instead" bar
                 if (!cur.isOfflineFile && !cur.slowBufferingDismissed) {
                     val stuck = (!st.loaded && (cur.resolvingStreams || streamStatus.value.isBuffering)) ||
@@ -598,14 +689,18 @@ internal class MoviesDesktopPlaybackController(
                     }
                 }
 
-                // Auto-skip IntroDB verified intro
+                // Auto-skip IntroDB verified intro (deduplicated so buffering never loops)
                 if (st.loaded && !st.paused && cur.segments.isNotEmpty() && playerPrefs.getBoolean("auto_skip_intro", false)) {
                     val posMs = (st.positionSec * 1000.0).roundToLong()
                     val durMs = (st.durationSec * 1000.0).roundToLong()
                     val intro = cur.segments.firstOrNull { it.type == MovieSegmentType.INTRO && it.at(posMs, durMs) }
                     if (intro != null) {
-                        mpv.seekAbsolute(intro.end / 1000.0)
-                        DesktopToastBus.emit("Auto-skipped Intro")
+                        val introKey = "${cur.title.ref}:${cur.currentEpisode?.id}:${intro.start}"
+                        if (lastAutoSkippedIntroKey != introKey) {
+                            lastAutoSkippedIntroKey = introKey
+                            mpv.seekAbsolute(intro.end / 1000.0)
+                            DesktopToastBus.emit("Auto-skipped Intro")
+                        }
                     }
                 }
 

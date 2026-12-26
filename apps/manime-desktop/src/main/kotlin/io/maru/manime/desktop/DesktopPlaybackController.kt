@@ -91,7 +91,18 @@ class DesktopPlaybackController(
     private var streamForwardJob: Job? = null
     private var monitorJob: Job? = null
     private var clipExportJob: Job? = null
+    private var advisoryHideJob: Job? = null
+    private var metadataJob: Job? = null
     private var slowBufferStartMs: Long = 0L
+    private val attemptedStreamKeys = LinkedHashSet<String>()
+    private var lastAutoSkippedOpKey: String? = null
+    private var lastHandledMpvErrorKey: String? = null
+
+    private fun streamKey(stream: StreamLink): String =
+        "${stream.infoHash ?: stream.url}|${stream.fileIdx ?: -1}"
+
+    private fun preferredAudioLangFor(mode: String): String =
+        if (mode.equals("DUB", ignoreCase = true)) "eng,en" else "jpn,ja"
 
     init {
         startMonitorLoop()
@@ -121,9 +132,14 @@ class DesktopPlaybackController(
         resolveJob?.cancel()
         streamForwardJob?.cancel()
         clipExportJob?.cancel()
+        advisoryHideJob?.cancel()
+        metadataJob?.cancel()
         TorrentStreamService.stopStream()
         mpv.stopMedia()
         slowBufferStartMs = System.currentTimeMillis()
+        attemptedStreamKeys.clear()
+        lastAutoSkippedOpKey = null
+        lastHandledMpvErrorKey = null
 
         val epList = playback.episodes.ifEmpty {
             listOf(CrunchyEpisodeMeta(episodeNumber = playback.episodeNum, title = playback.episodeTitle.ifBlank { "Episode ${playback.episodeNum}" }))
@@ -153,34 +169,36 @@ class DesktopPlaybackController(
             isPip = false
         )
 
-        scope.launch {
+        advisoryHideJob = scope.launch {
             delay(6_000L)
             _session.update { it?.copy(showAdvisory = false) }
         }
 
-        // Load AniSkip intervals & dub schedule in background
-        scope.launch(Dispatchers.IO) {
-            val isAdult = isExplicitAdultAnime(playback.media.isAdult, playback.media.genres)
-            val mappings = runCatching {
-                CrunchyrollStreamEngine.getAnimeMappings(
-                    anilistId = playback.media.mediaId,
-                    fallbackTitle = playback.media.title,
-                    includeEpisodeMetadata = false,
-                    candidateTitles = playback.media.candidateTitlesForStream,
-                    isAdult = isAdult
-                )
-            }.getOrNull()
-            if (mappings != null) {
-                val skips = runCatching {
-                    CrunchyrollStreamEngine.getAniSkipIntervals(mappings.malId, currentEp.episodeNumber)
-                }.getOrDefault(emptyList())
-                val dub = runCatching {
-                    AniScheduleRepository.getDubSchedule(playback.media.mediaId, mappings.malId)
+        // Load AniSkip intervals & dub schedule in background when online
+        if (!playback.offlineOnly) {
+            metadataJob = scope.launch(Dispatchers.IO) {
+                val isAdult = isExplicitAdultAnime(playback.media.isAdult, playback.media.genres)
+                val mappings = runCatching {
+                    CrunchyrollStreamEngine.getAnimeMappings(
+                        anilistId = playback.media.mediaId,
+                        fallbackTitle = playback.media.title,
+                        includeEpisodeMetadata = false,
+                        candidateTitles = playback.media.candidateTitlesForStream,
+                        isAdult = isAdult
+                    )
                 }.getOrNull()
-                _session.update { cur ->
-                    if (cur?.playback?.media?.mediaId == playback.media.mediaId && cur.currentEpisode.episodeNumber == currentEp.episodeNumber) {
-                        cur.copy(mappings = mappings, skipIntervals = skips, dubSchedule = dub)
-                    } else cur
+                if (mappings != null) {
+                    val skips = runCatching {
+                        CrunchyrollStreamEngine.getAniSkipIntervals(mappings.malId, currentEp.episodeNumber)
+                    }.getOrDefault(emptyList())
+                    val dub = runCatching {
+                        AniScheduleRepository.getDubSchedule(playback.media.mediaId, mappings.malId)
+                    }.getOrNull()
+                    _session.update { cur ->
+                        if (cur?.playback?.media?.mediaId == playback.media.mediaId && cur.currentEpisode.episodeNumber == currentEp.episodeNumber) {
+                            cur.copy(mappings = mappings, skipIntervals = skips, dubSchedule = dub)
+                        } else cur
+                    }
                 }
             }
         }
@@ -205,9 +223,10 @@ class DesktopPlaybackController(
                     speed = speed,
                     externalSubtitle = sidecar,
                     subtitleScale = subScale,
-                    subtitleBgOpacity = subBg
+                    subtitleBgOpacity = subBg,
+                    preferredAudioLang = preferredAudioLangFor(initAudio)
                 )
-                if (sidecar == null && isExplicitAdultAnime(playback.media.isAdult, playback.media.genres)) {
+                if (sidecar == null && !playback.offlineOnly && isExplicitAdultAnime(playback.media.isAdult, playback.media.genres)) {
                     fetchExternalSubtitles(autoAttach = true)
                 }
                 return@launch
@@ -236,6 +255,7 @@ class DesktopPlaybackController(
                         genres = playback.media.genres,
                         trailerYoutubeId = playback.media.trailerYoutubeId,
                         externalLinks = playback.media.externalLinks,
+                        isMusicOrConcert = playback.media.isMusicOrConcert,
                         onStreamsUpdated = { partial -> _session.update { it?.copy(streams = partial) } }
                     )
                 }
@@ -303,14 +323,30 @@ class DesktopPlaybackController(
         }
     }
 
+    private fun tryFallbackNextStream(reason: String): Boolean {
+        val cur = _session.value ?: return false
+        if (cur.isOfflineFile) return false
+        val next = cur.streams.firstOrNull { streamKey(it) !in attemptedStreamKeys } ?: return false
+        val resumeSec = mpvState.value.positionSec.takeIf { it > 1.0 } ?: 0.0
+        val isAdult = isExplicitAdultAnime(cur.playback.media.isAdult, cur.playback.media.genres)
+        DesktopToastBus.emit("Source failed, switching to backup source...")
+        scope.launch {
+            playStreamLink(next, startSec = resumeSec, isAdult = isAdult)
+        }
+        return true
+    }
+
     private suspend fun playStreamLink(stream: StreamLink, startSec: Double, isAdult: Boolean) {
         streamForwardJob?.cancel()
         TorrentStreamService.stopStream()
         slowBufferStartMs = System.currentTimeMillis()
+        attemptedStreamKeys.add(streamKey(stream))
 
         val speed = prefs.playbackSpeed.first().toDouble()
         val subScale = subtitleScaleForPref(prefs.subtitleSize.first())
         val subBg = if (prefs.subtitleBlackFill.first()) 0.65f else 0.0f
+        val curAudioMode = _session.value?.activeAudioMode?.ifBlank { null } ?: prefs.preferredAudio.first()
+        val audioLang = preferredAudioLangFor(curAudioMode)
 
         val inlineSub = stream.subtitles.firstOrNull { it.isDefault } ?: stream.subtitles.firstOrNull()
         val deferredSub = inlineSub?.let { DeferredExternalSubtitle(it.url, "${it.language.uppercase()} Subtitles") }
@@ -336,7 +372,8 @@ class DesktopPlaybackController(
                 speed = speed,
                 externalSubtitle = deferredSub,
                 subtitleScale = subScale,
-                subtitleBgOpacity = subBg
+                subtitleBgOpacity = subBg,
+                preferredAudioLang = audioLang
             )
             val isHardsubDirect = stream.sourceName.contains("HentaiMama", true) ||
                 stream.sourceName.contains("HentaiCity", true) ||
@@ -358,7 +395,9 @@ class DesktopPlaybackController(
             TorrentStreamService.streamStatus.collect { st ->
                 if (st.requestId != reqId) return@collect
                 if (st.error != null) {
-                    _session.update { it?.copy(resolveError = st.error) }
+                    if (!tryFallbackNextStream(st.error)) {
+                        _session.update { it?.copy(resolveError = st.error) }
+                    }
                     cancel()
                     return@collect
                 }
@@ -372,7 +411,8 @@ class DesktopPlaybackController(
                         speed = speed,
                         externalSubtitle = deferredSub,
                         subtitleScale = subScale,
-                        subtitleBgOpacity = subBg
+                        subtitleBgOpacity = subBg,
+                        preferredAudioLang = audioLang
                     )
                     if (deferredSub == null && isAdult) {
                         fetchExternalSubtitles(autoAttach = true)
@@ -487,7 +527,8 @@ class DesktopPlaybackController(
                 speed = speed,
                 externalSubtitle = sidecar,
                 subtitleScale = subScale,
-                subtitleBgOpacity = subBg
+                subtitleBgOpacity = subBg,
+                preferredAudioLang = preferredAudioLangFor(cur.activeAudioMode)
             )
             DesktopToastBus.emit("Switched to Offline Copy!")
         }
@@ -499,10 +540,17 @@ class DesktopPlaybackController(
         _session.update { it?.copy(activeAudioMode = normalized) }
         scope.launch {
             prefs.setPreferredAudio(normalized)
+            val engRegex = Regex("\\b(english|eng|dub|dubbed)\\b")
+            val jpnRegex = Regex("\\b(japanese|jpn|orig|original)\\b")
             val embedded = mpvState.value.audioTracks.firstOrNull { track ->
-                val lang = (track.lang.orEmpty() + " " + track.title.orEmpty()).lowercase()
-                if (normalized == "DUB") lang.contains("en") || lang.contains("dub")
-                else lang.contains("ja") || lang.contains("jp") || lang.contains("orig")
+                val langCode = track.lang.orEmpty().trim().lowercase()
+                val titleLow = track.title.orEmpty().trim().lowercase()
+                if (titleLow.contains("commentary") || titleLow.contains("descriptive")) return@firstOrNull false
+                if (normalized == "DUB") {
+                    langCode in setOf("en", "eng", "en-us", "en-gb") || engRegex.containsMatchIn(titleLow)
+                } else {
+                    langCode in setOf("ja", "jp", "jpn", "ja-jp") || jpnRegex.containsMatchIn(titleLow)
+                }
             }
             if (embedded != null) {
                 mpv.selectAudioTrack(embedded.id)
@@ -565,6 +613,7 @@ class DesktopPlaybackController(
         val activeSub = if (cur.clipBurnSubtitles) mpvState.value.subTracks.firstOrNull { it.selected } else null
         val subTrackId = activeSub?.takeIf { !it.external }?.id
         val externalSubPath = activeSub?.takeIf { it.external }?.externalFilename
+        val selectedAudioTrackId = mpvState.value.audioTracks.firstOrNull { it.selected }?.id
         val wasPlaying = !mpvState.value.paused
         if (wasPlaying) mpv.setPaused(true)
 
@@ -576,7 +625,8 @@ class DesktopPlaybackController(
                 startSec = range.startMs / 1000.0,
                 endSec = range.endMs / 1000.0,
                 burnSubTrackId = subTrackId,
-                externalSubtitlePath = externalSubPath
+                externalSubtitlePath = externalSubPath,
+                audioTrackId = selectedAudioTrackId
             ) { pct ->
                 _session.update { it?.copy(clipExportState = SnippetExportState.Exporting(pct, "Encoding MP4 ($pct%)...")) }
             }
@@ -685,6 +735,8 @@ class DesktopPlaybackController(
         resolveJob?.cancel()
         streamForwardJob?.cancel()
         clipExportJob?.cancel()
+        advisoryHideJob?.cancel()
+        metadataJob?.cancel()
         TorrentStreamService.stopStream()
         mpv.stopMedia()
         _session.value = null
@@ -720,6 +772,17 @@ class DesktopPlaybackController(
                     saveCurrentPosition()
                 }
 
+                // Auto-fallback to next untried stream if mpv reports a playback error
+                if (st.error != null && !cur.isOfflineFile && cur.resolveError == null) {
+                    val errKey = "${cur.playback.media.mediaId}:${cur.currentEpisode.episodeNumber}:${cur.selectedStream?.let(::streamKey)}:${st.error}"
+                    if (lastHandledMpvErrorKey != errKey) {
+                        lastHandledMpvErrorKey = errKey
+                        if (!tryFallbackNextStream(st.error)) {
+                            _session.update { it?.copy(resolveError = st.error) }
+                        }
+                    }
+                }
+
                 // Slow buffering detection -> below-controls "Download Instead" bar
                 if (!cur.isOfflineFile && !cur.slowBufferingDismissed) {
                     val stuck = (!st.loaded && (cur.resolvingStreams || streamStatus.value.isBuffering)) ||
@@ -734,30 +797,31 @@ class DesktopPlaybackController(
                     }
                 }
 
-                // Auto-Skip OP
+                // Auto-Skip OP (deduplicated per episode/opening so buffering never repeats seeks/toasts)
                 if (st.loaded && !st.paused && cur.skipIntervals.isNotEmpty() && prefs.autoSkipIntro.first()) {
                     val op = cur.skipIntervals.firstOrNull {
                         it.skipType == "op" && st.positionSec >= it.startTimeSeconds && st.positionSec < (it.endTimeSeconds - 1.5)
                     }
                     if (op != null) {
-                        mpv.seekAbsolute(op.endTimeSeconds)
-                        DesktopToastBus.emit("Auto-skipped Opening")
+                        val opKey = "${cur.playback.media.mediaId}:${cur.currentEpisode.episodeNumber}:${op.startTimeSeconds.toInt()}"
+                        if (lastAutoSkippedOpKey != opKey) {
+                            lastAutoSkippedOpKey = opKey
+                            mpv.seekAbsolute(op.endTimeSeconds)
+                            DesktopToastBus.emit("Auto-skipped Opening")
+                        }
                     }
                 }
 
                 // Auto-sync progress at configured percentage (default 80%)
                 val threshold = (prefs.trackWatchedPercent.first().coerceIn(10, 100)) / 100.0
-                if (st.loaded && st.durationSec > 60.0 && !cur.progressSyncedForEpisode &&
-                    st.positionSec / st.durationSec >= threshold && prefs.reportProgress.first()
+                if (st.loaded && st.durationSec > 15.0 && !cur.progressSyncedForEpisode &&
+                    st.positionSec / st.durationSec >= threshold
                 ) {
                     _session.update { it?.copy(progressSyncedForEpisode = true) }
                     val media = cur.playback.media
                     val epNum = cur.currentEpisode.episodeNumber
-                    if (epNum > media.progress) {
-                        val total = media.episodes ?: 0
-                        val nextStatus = if (total > 0 && epNum >= total) "COMPLETED" else "CURRENT"
-                        syncWatchedProgress(media, nextStatus, epNum)
-                    }
+                    val report = prefs.reportProgress.first()
+                    syncWatchedProgress(media, epNum, report)
                 }
 
                 // Autoplay next episode
@@ -770,37 +834,34 @@ class DesktopPlaybackController(
         }
     }
 
-    private fun syncWatchedProgress(media: AnimeMedia, status: String, progress: Int) {
+    private fun syncWatchedProgress(media: AnimeMedia, episodeNum: Int, reportProgress: Boolean) {
         scope.launch {
             val accounts = prefs.trackingAccounts.first()
-            val isAdult = isExplicitAdultAnime(media.isAdult, media.genres)
-            val account = accounts.forTitle(isAdult)
-            val updated = media.copy(listStatus = status, progress = progress)
-            if (account == null) {
-                if (accounts.active == null) {
-                    val saved = LocalLibraryStore.saveLocalEntry(context, media, status, progress, media.score)
-                    onProgressUpdated(saved)
-                }
-                return@launch
+            val tracked = LocalLibraryStore.recordEpisodeWatchedAt80Percent(
+                context = context,
+                media = media,
+                episodeNum = episodeNum,
+                reportProgress = reportProgress,
+                accounts = accounts
+            )
+            if (!tracked) return@launch
+            val savedLocal = LocalLibraryStore.localEntries.value[media.mediaId] ?: media.copy(
+                progress = maxOf(media.progress, episodeNum)
+            )
+            _session.update { cur ->
+                if (cur?.playback?.media?.mediaId == media.mediaId) {
+                    cur.copy(playback = cur.playback.copy(media = savedLocal))
+                } else cur
             }
-            runCatching {
-                withContext(Dispatchers.IO) {
-                    AniListClient.saveEntry(
-                        mediaId = media.mediaId,
-                        status = status,
-                        progress = progress,
-                        score = media.score,
-                        notes = media.notes,
-                        isPrivate = media.isPrivate,
-                        token = account.token,
-                        scoreFormat = account.scoreFormat
-                    )
-                }
-            }.onSuccess { synced ->
-                onProgressUpdated(synced)
-                DesktopToastBus.emit("Synced Ep $progress to AniList")
-            }.onFailure {
-                onProgressUpdated(updated)
+            onProgressUpdated(savedLocal)
+            val isAdult = isExplicitAdultAnime(media.isAdult, media.genres)
+            val targetAcc = accounts.forTitle(isAdult)
+            if (targetAcc != null && reportProgress) {
+                val stillQueued = LocalLibraryStore.pendingQueue.value.any { it.mediaId == media.mediaId }
+                DesktopToastBus.emit(
+                    if (stillQueued) "Saved Ep $episodeNum (will sync to AniList when online)"
+                    else "Synced Ep $episodeNum to AniList"
+                )
             }
         }
     }

@@ -65,7 +65,10 @@ object DesktopGamepadInput {
     @Volatile
     private var thread: Thread? = null
 
-    fun start(onAction: (GamepadAction) -> Unit) {
+    fun start(
+        isWindowFocused: () -> Boolean = { true },
+        onAction: (GamepadAction) -> Unit
+    ) {
         if (!System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true)) return
         val api = XInputApi.INSTANCE ?: return
         if (!running.compareAndSet(false, true)) return
@@ -76,9 +79,18 @@ object DesktopGamepadInput {
             var prevDir: GamepadAction? = null
             var nextRepeatAt = 0L
             var activeSlot = -1
+            var wasFocused = true
 
             while (running.get()) {
                 try {
+                    if (!isWindowFocused()) {
+                        prevButtons = 0
+                        prevDir = null
+                        wasFocused = false
+                        Thread.sleep(150L)
+                        continue
+                    }
+
                     var connected = false
                     if (activeSlot in 0..3 && api.XInputGetState(activeSlot, state) == XInputApi.ERROR_SUCCESS) {
                         connected = true
@@ -112,6 +124,15 @@ object DesktopGamepadInput {
                         (buttons and XInputApi.DPAD_LEFT) != 0 || lx < -deadzone -> GamepadAction.LEFT
                         (buttons and XInputApi.DPAD_RIGHT) != 0 || lx > deadzone -> GamepadAction.RIGHT
                         else -> null
+                    }
+
+                    if (!wasFocused) {
+                        prevButtons = buttons
+                        prevDir = dir
+                        nextRepeatAt = now + 310L
+                        wasFocused = true
+                        Thread.sleep(24L)
+                        continue
                     }
 
                     if (dir != null) {

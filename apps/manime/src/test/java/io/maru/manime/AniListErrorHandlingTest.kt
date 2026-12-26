@@ -41,4 +41,12 @@ class AniListErrorHandlingTest {
         val outage = describeAniListSearchFailure(AniListRequestException(503, "Service Unavailable"))
         assertTrue(outage.contains("HTTP 503"))
     }
+
+    @Test
+    fun knownDubRegistryTracksDecisionsWithoutNetwork() {
+        val sampleId = 9912345
+        KnownDubRegistry.recordKnownDub(sampleId)
+        assertTrue(KnownDubRegistry.isKnownDub(sampleId))
+        assertTrue(KnownDubRegistry.hasCachedDecision(sampleId))
+    }
 }

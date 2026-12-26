@@ -10,6 +10,8 @@ import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 internal data class AniListSession(
     val token: String = "",
@@ -52,6 +54,9 @@ internal data class AniListTrackingAccounts(
 
 private object DesktopPrefsBacking {
     private val ioLock = Any()
+    private val writeExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "NanamiPrefsIO").apply { isDaemon = true }
+    }
     @Volatile
     private var loaded = false
     val state = MutableStateFlow<Map<String, Any?>>(emptyMap())
@@ -82,13 +87,33 @@ private object DesktopPrefsBacking {
 
     fun edit(context: Context, block: (MutableMap<String, Any?>) -> Unit) {
         ensureLoaded(context)
-        synchronized(ioLock) {
+        val snapshot = synchronized(ioLock) {
             val next = LinkedHashMap(state.value)
             block(next)
             state.value = next
+            LinkedHashMap(next)
+        }
+        val appCtx = context.applicationContext
+        runCatching {
+            writeExecutor.execute {
+                persistSnapshot(appCtx, snapshot)
+            }
+        }.onFailure {
+            persistSnapshot(appCtx, snapshot)
+        }
+    }
+
+    fun flushBlocking() {
+        runCatching {
+            writeExecutor.submit {}.get(2, TimeUnit.SECONDS)
+        }
+    }
+
+    private fun persistSnapshot(context: Context, snapshot: Map<String, Any?>) {
+        synchronized(ioLock) {
             runCatching {
                 val obj = JSONObject()
-                for ((k, v) in next) {
+                for ((k, v) in snapshot) {
                     when (v) {
                         null -> {}
                         is Set<*> -> obj.put(k, JSONArray(v.toList()))
@@ -114,6 +139,7 @@ class MAnimePrefs(private val context: Context) {
     }
 
     companion object {
+        internal fun flushPendingWrites() = DesktopPrefsBacking.flushBlocking()
         const val KEY_ANILIST_TOKEN = "anilist_token"
         const val KEY_ANILIST_USERNAME = "anilist_username"
         const val KEY_ANILIST_AVATAR = "anilist_avatar"
@@ -324,6 +350,10 @@ class MAnimePrefs(private val context: Context) {
             val remaining = parseAccountsJson(prefs.str(KEY_ANILIST_ACCOUNTS))
                 .filterNot { it.username.equals(activeName, ignoreCase = true) }
             prefs[KEY_ANILIST_ACCOUNTS] = encodeAccountsJson(remaining)
+            val nsfwId = (prefs[KEY_NSFW_ANILIST_ACCOUNT_ID] as? Number)?.toInt()
+            if (nsfwId != null && remaining.none { it.id == nsfwId }) {
+                prefs.remove(KEY_NSFW_ANILIST_ACCOUNT_ID)
+            }
             val fallback = remaining.firstOrNull()
             if (fallback != null) {
                 prefs[KEY_ANILIST_TOKEN] = fallback.token

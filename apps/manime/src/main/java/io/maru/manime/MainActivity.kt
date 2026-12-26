@@ -278,8 +278,7 @@ class MainActivity : ComponentActivity() {
                 else -> null
             }
             if (navKey != null) {
-                val isHoriz = event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT || event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
-                if (!(theaterBypassForTextInput && isHoriz)) {
+                if (!theaterBypassForTextInput) {
                     val action = NanamiTheaterModeState.onNavigationKeyPressed(navKey.first, navKey.second)
                     if (action != TheaterNavAction.ALREADY_IN_THEATER) return true
                 }
@@ -516,7 +515,10 @@ fun AppNavigation(
     // Initialize persistent stores on launch
     val legacyCacheFile = remember { File(context.filesDir, "cached_user_lists.json") }
     LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) { legacyCacheFile.delete() }
+        withContext(Dispatchers.IO) {
+            AniListClient.initDiskCache(context.cacheDir)
+            legacyCacheFile.delete()
+        }
         LocalLibraryStore.ensureLoaded(context)
         KnownDubRegistry.ensureLoaded(context)
         TorrentStreamService.loadOfflineVault(context)
@@ -548,13 +550,19 @@ fun AppNavigation(
     var profileLoadFailed by remember(accountKey) { mutableStateOf(false) }
     var profileRefresh by remember { mutableIntStateOf(0) }
 
-    // Automatically flush queued 80%-watch & offline AniList edits as soon as internet reconnects!
+    // Automatically flush queued 80%-watch & offline AniList edits on boot or when internet reconnects!
     val accountPendingCount = remember(pendingQueue, trackingAccounts) {
         pendingQueue.count { trackingAccounts.forUpdate(it) != null }
     }
+    var wasOfflineForFlush by remember { mutableStateOf(true) }
 
-    LaunchedEffect(isOnline, trackingAccounts, accountPendingCount) {
-        if (isOnline && accountPendingCount > 0) {
+    LaunchedEffect(isOnline, trackingAccounts) {
+        if (!isOnline) {
+            wasOfflineForFlush = true
+            return@LaunchedEffect
+        }
+        if (wasOfflineForFlush && accountPendingCount > 0) {
+            wasOfflineForFlush = false
             val synced = LocalLibraryStore.flushPendingQueue(context, trackingAccounts)
             if (synced > 0) {
                 profileRefresh++
@@ -564,6 +572,8 @@ fun AppNavigation(
                     Toast.LENGTH_SHORT
                 ).show()
             }
+        } else {
+            wasOfflineForFlush = false
         }
     }
 
@@ -730,7 +740,9 @@ fun AppNavigation(
         }
         isProfileLoading = true
         profileLoadFailed = false
-        val result = loadAniList { AniListClient.getUserListRawJson(anilistUsername, anilistToken).second }
+        val result = loadAniList {
+            AniListClient.getUserListRawJson(anilistUsername, anilistToken, forceRefresh = profileRefresh > 0).second
+        }
         result.onSuccess { userAnimeLists = it }
         profileLoadFailed = result.isFailure
         isProfileLoading = false
@@ -739,8 +751,9 @@ fun AppNavigation(
     LaunchedEffect(dashboardRefresh) {
         isDashboardLoading = true
         dashboardLoadFailed = false
-        val trending = async { loadAniList { AniListClient.getTrending(28) } }
-        val simulcasts = async { loadAniList { AniListClient.getSimulcastSchedule(28) } }
+        val force = dashboardRefresh > 0
+        val trending = async { loadAniList { AniListClient.getTrending(28, forceRefresh = force) } }
+        val simulcasts = async { loadAniList { AniListClient.getSimulcastSchedule(28, forceRefresh = force) } }
         val trendingResult = trending.await().onSuccess { trendingList = it }
         val simulcastResult = simulcasts.await().onSuccess { simulcastList = it }
         dashboardLoadFailed = trendingResult.isFailure || simulcastResult.isFailure
@@ -761,11 +774,11 @@ fun AppNavigation(
                     token = anilistToken.ifBlank { null }
                 )
                 "For You" -> {
-                    if (recommendationSeeds.isEmpty()) AniListClient.getTrending(36)
+                    if (recommendationSeeds.isEmpty()) AniListClient.getTrending(28)
                     else AniListClient.getRecommendations(recommendationSeeds)
                 }
-                "Simulcast Calendar" -> AniListClient.getSimulcastSchedule(45)
-                "Trending Now" -> AniListClient.getTrending(36)
+                "Simulcast Calendar" -> AniListClient.getSimulcastSchedule(28)
+                "Trending Now" -> AniListClient.getTrending(28)
                 "Slice of Life" -> AniListClient.browseCategory(genre = "Slice of Life", perPage = 40)
                 "Romance & CGDCT" -> AniListClient.browseCategory(genre = "Romance", tag = "Cute Girls Doing Cute Things", perPage = 40)
                 "Action & Shounen" -> AniListClient.browseCategory(genre = "Action", perPage = 40)
@@ -773,7 +786,7 @@ fun AppNavigation(
                 "Music & Idols" -> AniListClient.browseCategory(genre = "Music", tag = "Idol", perPage = 40)
                 "Fantasy" -> AniListClient.browseCategory(genre = "Fantasy", perPage = 40)
                 "Comedy" -> AniListClient.browseCategory(genre = "Comedy", perPage = 40)
-                else -> AniListClient.getTrending(36)
+                else -> AniListClient.getTrending(28)
             }
         }
         result.onSuccess { recommendations = it.distinctBy(AnimeMedia::mediaId) }
@@ -816,8 +829,8 @@ fun AppNavigation(
     }
     SideEffect {
         MainActivity.theaterBypassForPlayer = activePlayback != null && !isPlayerMinimized
-        MainActivity.theaterBypassForTextInput = currentRoute is ScreenRoute.Tab &&
-            selectedScreen == NavigationScreen.SEARCH
+        MainActivity.theaterBypassForTextInput = composerHost.activeRequest != null ||
+            (currentRoute is ScreenRoute.Tab && selectedScreen == NavigationScreen.SEARCH)
     }
 
     CompositionLocalProvider(

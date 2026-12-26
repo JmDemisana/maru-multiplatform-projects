@@ -18,6 +18,7 @@ import java.io.File
 import java.io.RandomAccessFile
 import java.net.URI
 import java.nio.channels.FileLock
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class MoviesDeviceVolumeState(
@@ -141,6 +142,9 @@ object MoviesDesktopPlatform {
     private var lockFile: RandomAccessFile? = null
 
     private val mediaKeyHookRunning = AtomicBoolean(false)
+    private val mediaKeyExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "NanamiMoviesMediaKeyDispatch").apply { isDaemon = true }
+    }
     @Volatile private var mediaKeyHookHandle: WinUser.HHOOK? = null
     @Volatile private var mediaKeyCallbackRef: WinUser.LowLevelKeyboardProc? = null
     @Volatile private var mediaKeyThreadId: Int = 0
@@ -212,15 +216,15 @@ object MoviesDesktopPlatform {
                     if (nCode >= 0 && isKeyDown && info != null && isPlayerSessionActive()) {
                         when (info.vkCode) {
                             0xB3 -> {
-                                onPlayPauseMediaKey?.invoke()
+                                mediaKeyExecutor.execute { runCatching { onPlayPauseMediaKey?.invoke() } }
                                 return@LowLevelKeyboardProc WinDef.LRESULT(1)
                             }
                             0xB0 -> {
-                                onNextMediaKey?.invoke()
+                                mediaKeyExecutor.execute { runCatching { onNextMediaKey?.invoke() } }
                                 return@LowLevelKeyboardProc WinDef.LRESULT(1)
                             }
                             0xB1 -> {
-                                onPrevMediaKey?.invoke()
+                                mediaKeyExecutor.execute { runCatching { onPrevMediaKey?.invoke() } }
                                 return@LowLevelKeyboardProc WinDef.LRESULT(1)
                             }
                         }

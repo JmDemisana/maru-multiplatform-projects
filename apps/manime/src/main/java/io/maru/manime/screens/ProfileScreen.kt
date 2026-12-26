@@ -851,9 +851,17 @@ fun ProfileScreen(
                         CircularProgressIndicator(color = CrunchyOrange)
                     }
                 } else if (loadFailed && listForTab.isEmpty() && anilistToken.isNotBlank()) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text("Couldn't refresh your AniList lists right now.", color = MaruTextMuted)
+                    Box(modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
+                        Column(
+                            modifier = Modifier.widthIn(max = 520.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = describeAniListFailure(null, "Couldn't refresh your AniList lists right now."),
+                                color = MaruTextMuted,
+                                textAlign = TextAlign.Center
+                            )
                             TextButton(
                                 onClick = onRetry,
                                 modifier = Modifier.nanamiFocusHighlight(CrunchyOrange, cornerRadius = 8.dp)

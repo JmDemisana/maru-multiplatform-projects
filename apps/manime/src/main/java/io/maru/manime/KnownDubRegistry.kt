@@ -2,6 +2,7 @@ package io.maru.manime
 
 import android.content.Context
 import android.util.AtomicFile
+import io.maru.manime.extensions.AniScheduleRepository
 import io.maru.manime.extensions.CrunchyrollStreamEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -33,36 +34,75 @@ object KnownDubRegistry {
 
     @Volatile
     private var initialized = false
+    @Volatile
+    private var appContextRef: Context? = null
+    @Volatile
+    private var scheduleSeededAtMs: Long = 0L
 
     private const val NEGATIVE_TTL_MS = 6L * 3600L * 1000L // Re-check undubbed airing shows after 6 hours
+    private const val FINISHED_NEGATIVE_TTL_MS = 24L * 3600L * 1000L // Re-check finished undubbed shows after 24 hours
     private const val POSITIVE_TTL_MS = 30L * 24L * 3600L * 1000L
+    private const val SCHEDULE_SEED_TTL_MS = 20L * 60L * 1000L
 
     private fun cacheFile(context: Context) = AtomicFile(File(context.filesDir, "known_dub_registry.json"))
 
     suspend fun ensureLoaded(context: Context) = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        appContextRef = appCtx
         synchronized(ioLock) {
-            if (initialized) return@withContext
-            readFromDisk(cacheFile(context))
-            initialized = true
+            if (!initialized) {
+                readFromDisk(cacheFile(appCtx))
+                initialized = true
+            }
+        }
+        seedFromAniScheduleIfStale(appCtx)
+    }
+
+    private suspend fun seedFromAniScheduleIfStale(appCtx: Context) {
+        val now = System.currentTimeMillis()
+        if (now - scheduleSeededAtMs < SCHEDULE_SEED_TTL_MS) return
+        scheduleSeededAtMs = now
+        val scheduleIds = runCatching { AniScheduleRepository.getAllDubbedAniListIds() }.getOrDefault(emptySet())
+        if (scheduleIds.isEmpty()) return
+        var addedAny = false
+        val current = _dubbedIds.value
+        val toAdd = LinkedHashSet<Int>()
+        for (id in scheduleIds) {
+            if (id <= 0) continue
+            probedSessionMap[id] = true
+            persistedTimestampMap[id] = now
+            if (id !in current) {
+                toAdd += id
+                addedAny = true
+            }
+        }
+        if (addedAny) {
+            _dubbedIds.value = current + toAdd
+            synchronized(ioLock) {
+                runCatching { writeToDisk(cacheFile(appCtx)) }
+            }
         }
     }
 
     fun recordKnownDub(mediaId: Int, context: Context? = null) {
         if (mediaId <= 0) return
+        val targetCtx = context?.applicationContext ?: appContextRef
         probedSessionMap[mediaId] = true
         persistedTimestampMap[mediaId] = System.currentTimeMillis()
         val current = _dubbedIds.value
         if (mediaId !in current) {
             _dubbedIds.value = current + mediaId
-            if (context != null) {
+            if (targetCtx != null) {
                 synchronized(ioLock) {
-                    runCatching { writeToDisk(cacheFile(context.applicationContext)) }
+                    runCatching { writeToDisk(cacheFile(targetCtx)) }
                 }
             }
         }
     }
 
     fun isKnownDub(mediaId: Int): Boolean = mediaId in _dubbedIds.value
+
+    fun hasCachedDecision(mediaId: Int): Boolean = probedSessionMap.containsKey(mediaId)
 
     /**
      * Quietly probes live stream sources for visible anime that AniList hasn't marked dubbed yet
@@ -78,7 +118,7 @@ object KnownDubRegistry {
 
         for (media in candidates) {
             if (media.hasEnglishDub || media.mediaId in _dubbedIds.value) {
-                recordKnownDub(media.mediaId)
+                recordKnownDub(media.mediaId, context)
             }
         }
 
@@ -90,7 +130,7 @@ object KnownDubRegistry {
                     media.mediaId !in _dubbedIds.value &&
                     !media.status.equals("NOT_YET_RELEASED", ignoreCase = true) &&
                     (media.latestAiredEpisode == null || media.latestAiredEpisode!! > 0) &&
-                    shouldProbe(media.mediaId, now)
+                    shouldProbe(media.mediaId, now, isFinished = media.status.equals("FINISHED", ignoreCase = true))
             }
             .sortedByDescending { it.isReleasing } // Prioritize currently airing seasonal simuldubs!
             .take(maxProbes)
@@ -121,10 +161,14 @@ object KnownDubRegistry {
         }
     }
 
-    private fun shouldProbe(mediaId: Int, nowMs: Long): Boolean {
+    private fun shouldProbe(mediaId: Int, nowMs: Long, isFinished: Boolean = false): Boolean {
         val prevResult = probedSessionMap[mediaId] ?: return true
         val ts = persistedTimestampMap[mediaId] ?: 0L
-        val ttl = if (prevResult) POSITIVE_TTL_MS else NEGATIVE_TTL_MS
+        val ttl = when {
+            prevResult -> POSITIVE_TTL_MS
+            isFinished -> FINISHED_NEGATIVE_TTL_MS
+            else -> NEGATIVE_TTL_MS
+        }
         return (nowMs - ts) >= ttl
     }
 

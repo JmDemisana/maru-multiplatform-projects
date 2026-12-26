@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -52,8 +53,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.*
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
+import coil3.disk.DiskCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
+import okio.Path.Companion.toOkioPath
 import io.maru.manime.*
 import io.maru.manime.auth.NanamiQrAuthDialog
 import io.maru.manime.desktop.engine.DesktopGamepadInput
@@ -109,11 +112,17 @@ private val NanamiColors = darkColorScheme(
 
 private sealed interface DesktopScreenRoute {
     val depth: Int
+    val stateKey: String
     data class Tab(val tab: MainTab) : DesktopScreenRoute {
         override val depth: Int = 0
+        override val stateKey: String = "tab_${tab.name}"
     }
-    data class Anime(val media: AnimeMedia, override val depth: Int, val navId: Long) : DesktopScreenRoute
-    data class User(val username: String, override val depth: Int, val navId: Long) : DesktopScreenRoute
+    data class Anime(val media: AnimeMedia, override val depth: Int, val navId: Long) : DesktopScreenRoute {
+        override val stateKey: String = "anime_${media.mediaId}_$navId"
+    }
+    data class User(val username: String, override val depth: Int, val navId: Long) : DesktopScreenRoute {
+        override val stateKey: String = "user_${username.lowercase()}_$navId"
+    }
 }
 
 private object DesktopCrashLogger {
@@ -166,6 +175,12 @@ fun main() {
             .build()
         ImageLoader.Builder(ctx)
             .components { add(OkHttpNetworkFetcherFactory(callFactory = { imgHttp })) }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(File(DesktopStore.appDataDir(), "cache/images").also { it.mkdirs() }.toOkioPath())
+                    .maxSizeBytes(250L * 1024L * 1024L)
+                    .build()
+            }
             .crossfade(true)
             .build()
     }
@@ -180,7 +195,8 @@ fun main() {
     }
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + coroutineErrors)
 
-    // Trigger initial loads for Android's real LocalLibraryStore, KnownDubRegistry, and OfflineVault
+    // Trigger initial loads for AniList disk cache, LocalLibraryStore, KnownDubRegistry, and OfflineVault
+    AniListClient.initDiskCache(desktopContext.cacheDir)
     appScope.launch(Dispatchers.IO) {
         KnownDubRegistry.ensureLoaded(desktopContext)
         LocalLibraryStore.ensureLoaded(desktopContext)
@@ -231,6 +247,7 @@ fun main() {
 
         fun cleanExit() {
             playbackController.saveCurrentPosition()
+            MAnimePrefs.flushPendingWrites()
             DesktopGamepadInput.stop()
             DesktopPlatform.stopMediaKeyListener()
             DesktopPlatform.cancelAniListOAuth()
@@ -308,9 +325,11 @@ fun main() {
 
         var volumeHudState by remember { mutableStateOf<DeviceVolumeState?>(null) }
         var volumeHudTick by remember { mutableStateOf(0L) }
+        var volumeSetJob by remember { mutableStateOf<Job?>(null) }
 
         fun adjustDeviceVolume(up: Boolean) {
-            appScope.launch(Dispatchers.IO) {
+            volumeSetJob?.cancel()
+            volumeSetJob = appScope.launch(Dispatchers.IO) {
                 val updated = DesktopPlatform.stepSystemVolume(up = up)
                 withContext(Dispatchers.Main) {
                     if (updated != null) {
@@ -322,8 +341,13 @@ fun main() {
         }
 
         fun setDeviceVolumePercent(pct: Int) {
-            appScope.launch(Dispatchers.IO) {
-                val updated = DesktopPlatform.setSystemVolumePercent(pct)
+            val clamped = pct.coerceIn(0, 100)
+            volumeHudState = DeviceVolumeState(percent = clamped, muted = clamped == 0)
+            volumeHudTick = System.currentTimeMillis()
+            volumeSetJob?.cancel()
+            volumeSetJob = appScope.launch(Dispatchers.IO) {
+                delay(24L)
+                val updated = DesktopPlatform.setSystemVolumePercent(clamped)
                 withContext(Dispatchers.Main) {
                     if (updated != null) {
                         volumeHudState = updated
@@ -334,7 +358,8 @@ fun main() {
         }
 
         fun toggleDeviceMute() {
-            appScope.launch(Dispatchers.IO) {
+            volumeSetJob?.cancel()
+            volumeSetJob = appScope.launch(Dispatchers.IO) {
                 val updated = DesktopPlatform.toggleSystemMute()
                 withContext(Dispatchers.Main) {
                     if (updated != null) {
@@ -400,7 +425,9 @@ fun main() {
                     AWTEvent.MOUSE_EVENT_MASK or AWTEvent.MOUSE_MOTION_EVENT_MASK or AWTEvent.KEY_EVENT_MASK
                 )
             }
-            DesktopGamepadInput.start { action ->
+            DesktopGamepadInput.start(
+                isWindowFocused = { awtWindowRef.value?.isActive == true }
+            ) { action ->
                 appScope.launch {
                     val ws = playbackController.session.value
                     val activeVideoStage = ws != null && !ws.isMinimized && !ws.isPip && !ws.clipStudioOpen && !ws.settingsSheetOpen && !ws.theaterEpisodesOpen
@@ -694,6 +721,8 @@ private fun NanamiRealAndroidDesktopApp(
 
     val localEntries by LocalLibraryStore.localEntries.collectAsState()
     val pendingQueue by LocalLibraryStore.pendingQueue.collectAsState()
+    val trackingAccounts by prefs.trackingAccounts.collectAsState(initial = AniListTrackingAccounts())
+    val storeSyncingQueue by LocalLibraryStore.isSyncing.collectAsState()
     val offlineEpisodes by TorrentStreamService.offlineEpisodes.collectAsState()
     val watchSession by playbackController.session.collectAsState()
 
@@ -702,6 +731,7 @@ private fun NanamiRealAndroidDesktopApp(
     var nextNavId by remember { mutableStateOf(1L) }
     val currentRoute = routeStack.lastOrNull() ?: DesktopScreenRoute.Tab(MainTab.HOME)
     val activeTab = (currentRoute as? DesktopScreenRoute.Tab)?.tab ?: MainTab.HOME
+    val screenStateHolder = rememberSaveableStateHolder()
     val composerHost = remember { AniListComposerHost() }
 
     // Shared Data States fed into Android's REAL DashboardScreen, ProfileScreen, SearchScreen, SettingsScreen
@@ -717,7 +747,8 @@ private fun NanamiRealAndroidDesktopApp(
     var browseItems by remember { mutableStateOf<List<AnimeMedia>>(emptyList()) }
     var browseLoading by remember { mutableStateOf(false) }
     var browseLoadFailed by remember { mutableStateOf(false) }
-    var isSyncingQueue by remember { mutableStateOf(false) }
+    var manualSyncingQueue by remember { mutableStateOf(false) }
+    val isSyncingQueue = storeSyncingQueue || manualSyncingQueue
     var signInBusy by remember { mutableStateOf(false) }
     var showQrAuthDialog by remember { mutableStateOf(false) }
 
@@ -738,8 +769,11 @@ private fun NanamiRealAndroidDesktopApp(
     }
 
     val isLoggedIn = session.token.isNotBlank()
-    val canShowNsfwContent = isLoggedIn && viewer?.contentOptions?.displayAdultContent == true
+    val contentOptions = viewer?.contentOptions ?: session.contentOptions
+    val canShowNsfwContent = isLoggedIn && contentOptions?.displayAdultContent == true
     val effectiveHideNsfw = hideNsfwContent || !canShowNsfwContent
+    val hideNsfwSearch = effectiveHideNsfw || contentOptions?.includeAdultContentInSearch != true
+    val hideNsfwActivities = effectiveHideNsfw || contentOptions?.displayAdultActivities != true
     val activeAccountObj = remember(savedAccounts, session.token) {
         savedAccounts.firstOrNull { it.token == session.token }
     }
@@ -753,15 +787,63 @@ private fun NanamiRealAndroidDesktopApp(
             activeAccountId = activeAccountObj?.id
         )
     }
-    val watchingList = remember(mergedLists) { mergedLists["Watching"].orEmpty().ifEmpty { mergedLists["CURRENT"].orEmpty() } }
-    val librarySeeds = remember(mergedLists) {
-        mergedLists.values.asSequence().flatten().map { it.mediaId }.distinct().take(12).toList()
+    val visibleLists = remember(mergedLists, effectiveHideNsfw) {
+        mergedLists.mapValues { (_, entries) -> entries.filterNsfw(effectiveHideNsfw) }
     }
-    val completedOffline = remember(offlineEpisodes) { offlineEpisodes.filter { it.isCompleted } }
+    val visibleLibrary = remember(visibleLists) {
+        visibleLists.values.flatten().distinctBy { it.mediaId }
+    }
+    val watchingList = remember(visibleLibrary) {
+        visibleLibrary.filter { it.listStatus in listOf("CURRENT", "REPEATING") }
+    }
+    val librarySeeds = remember(watchingList, visibleLists) {
+        val completed = visibleLists.entries
+            .filter { (k, _) -> k.equals("Completed", ignoreCase = true) || k.startsWith("Completed", ignoreCase = true) }
+            .flatMap { it.value }
+        val planning = visibleLists.entries
+            .filter { (k, _) -> k.equals("Planning", ignoreCase = true) || k.startsWith("Planning", ignoreCase = true) }
+            .flatMap { it.value }
+        buildList {
+            addAll(watchingList.map { it.mediaId })
+            addAll(completed.take(8).map { it.mediaId })
+            addAll(planning.take(4).map { it.mediaId })
+        }.distinct().take(12)
+    }
+    val hentaiRecommendationSeeds = remember(mergedLists, selectedBrowseCategory) {
+        if (selectedBrowseCategory != HENTAI_BROWSE_CATEGORY) emptyList()
+        else mergedLists.values.asSequence().flatten()
+            .filter { isExplicitAdultAnime(it.isAdult, it.genres) }
+            .map { it.mediaId }
+            .distinct()
+            .take(12)
+            .toList()
+    }
+    val completedOffline = remember(offlineEpisodes, effectiveHideNsfw) {
+        offlineEpisodes.filter { it.isCompleted && (!effectiveHideNsfw || it.isAdultContent == false) }
+    }
     val offlineTotalBytes = remember(completedOffline) { completedOffline.sumOf { it.sizeBytes } }
     val activeDownloadCount = remember(offlineEpisodes) { offlineEpisodes.count { !it.isCompleted } }
 
+    LaunchedEffect(effectiveHideNsfw, routeStack, watchSession) {
+        if (effectiveHideNsfw) {
+            val hiddenRoutes = routeStack.filterIsInstance<DesktopScreenRoute.Anime>()
+                .filterNot { it.media.isVisibleWithNsfwHidden }
+            if (hiddenRoutes.isNotEmpty()) {
+                hiddenRoutes.forEach { screenStateHolder.removeState(it.stateKey) }
+                routeStack = (routeStack - hiddenRoutes.toSet()).ifEmpty { listOf(DesktopScreenRoute.Tab(MainTab.HOME)) }
+            }
+            if (watchSession != null && !watchSession!!.playback.media.isVisibleWithNsfwHidden) {
+                playbackController.closeSession()
+            }
+            if (selectedBrowseCategory == HENTAI_BROWSE_CATEGORY) {
+                selectedBrowseCategory = "For You"
+            }
+        }
+    }
+
     fun openAnime(media: AnimeMedia) {
+        if (effectiveHideNsfw && !media.isVisibleWithNsfwHidden) return
+        if ((routeStack.lastOrNull() as? DesktopScreenRoute.Anime)?.media?.mediaId == media.mediaId) return
         if (watchSession != null && !watchSession!!.isMinimized) {
             if (NanamiTheaterModeState.isTheaterMode.value) playbackController.closeSession() else playbackController.minimize()
         }
@@ -779,6 +861,7 @@ private fun NanamiRealAndroidDesktopApp(
         if (watchSession != null && !watchSession!!.isMinimized) {
             if (NanamiTheaterModeState.isTheaterMode.value) playbackController.closeSession() else playbackController.minimize()
         }
+        routeStack.drop(1).forEach { screenStateHolder.removeState(it.stateKey) }
         routeStack = listOf(DesktopScreenRoute.Tab(tab))
     }
 
@@ -791,6 +874,7 @@ private fun NanamiRealAndroidDesktopApp(
 
     fun popRoute(): Boolean {
         if (routeStack.size > 1) {
+            routeStack.lastOrNull()?.let { screenStateHolder.removeState(it.stateKey) }
             routeStack = routeStack.dropLast(1)
             return true
         }
@@ -909,17 +993,39 @@ private fun NanamiRealAndroidDesktopApp(
         }
     }
 
-    suspend fun refreshDashboardAndLists() {
+    suspend fun refreshListsOnly(forceRefresh: Boolean = false) {
+        val tok = session.token
+        val uname = session.username
+        if (tok.isBlank() || uname.isBlank()) {
+            remoteLists = emptyMap()
+            listsLoading = false
+            listsLoadFailed = false
+            return
+        }
+        listsLoading = true
+        val res = withContext(Dispatchers.IO) {
+            runCatching { AniListClient.getUserList(uname, tok, forceRefresh = forceRefresh) }.getOrNull()
+        }
+        if (res != null) {
+            remoteLists = res
+            listsLoadFailed = false
+        } else {
+            listsLoadFailed = true
+        }
+        listsLoading = false
+    }
+
+    suspend fun refreshDashboardAndLists(forceRefresh: Boolean = false) {
         homeLoading = true
         homeLoadFailed = false
         val tok = session.token
         val uname = session.username
         coroutineScope {
-            val tJob = async(Dispatchers.IO) { runCatching { AniListClient.getTrending(24) }.getOrNull() }
-            val sJob = async(Dispatchers.IO) { runCatching { AniListClient.getSimulcastSchedule(24) }.getOrNull() }
+            val tJob = async(Dispatchers.IO) { runCatching { AniListClient.getTrending(28, forceRefresh = forceRefresh) }.getOrNull() }
+            val sJob = async(Dispatchers.IO) { runCatching { AniListClient.getSimulcastSchedule(28, forceRefresh = forceRefresh) }.getOrNull() }
             val listJob = if (tok.isNotBlank() && uname.isNotBlank()) {
                 listsLoading = true
-                async(Dispatchers.IO) { runCatching { AniListClient.getUserList(uname, tok) }.getOrNull() }
+                async(Dispatchers.IO) { runCatching { AniListClient.getUserList(uname, tok, forceRefresh = forceRefresh) }.getOrNull() }
             } else null
             val viewerJob = if (tok.isNotBlank()) {
                 async(Dispatchers.IO) { runCatching { AniListClient.getViewer(tok) }.getOrNull() }
@@ -953,52 +1059,77 @@ private fun NanamiRealAndroidDesktopApp(
         homeLoading = false
     }
 
-    suspend fun loadBrowseCategory(cat: String) {
+    suspend fun loadBrowseCategory(cat: String, forceRefresh: Boolean = false) {
+        if (cat == HENTAI_BROWSE_CATEGORY && effectiveHideNsfw) return
         browseLoading = true
         browseLoadFailed = false
         val result = withContext(Dispatchers.IO) {
             runCatching {
                 when (cat) {
                     HENTAI_BROWSE_CATEGORY -> AniListClient.browseHentaiSuggestions(
-                        seedMediaIds = emptyList(),
-                        perPage = 36,
+                        seedMediaIds = hentaiRecommendationSeeds,
+                        perPage = 40,
                         token = session.token.ifBlank { null }
                     )
-                    "For You" -> if (librarySeeds.isNotEmpty()) AniListClient.getRecommendations(librarySeeds) else AniListClient.getTrending(36)
-                    "Simulcast Calendar" -> AniListClient.getSimulcastSchedule(36)
-                    "Trending Now" -> AniListClient.getTrending(36)
-                    "Romance & CGDCT" -> AniListClient.browseCategory(genre = "Romance", perPage = 36)
-                    "Music & Idols" -> AniListClient.browseCategory(genre = "Music", perPage = 36)
-                    "Slice of Life" -> AniListClient.browseCategory(genre = "Slice of Life", perPage = 36)
-                    "Action & Shounen" -> AniListClient.browseCategory(genre = "Action", perPage = 36)
-                    "Sci-Fi & Cyberpunk" -> AniListClient.browseCategory(genre = "Sci-Fi", perPage = 36)
-                    "Fantasy" -> AniListClient.browseCategory(genre = "Fantasy", perPage = 36)
-                    "Comedy" -> AniListClient.browseCategory(genre = "Comedy", perPage = 36)
-                    else -> AniListClient.getTrending(36)
+                    "For You" -> if (librarySeeds.isNotEmpty()) AniListClient.getRecommendations(librarySeeds, forceRefresh = forceRefresh) else AniListClient.getTrending(28, forceRefresh = forceRefresh)
+                    "Simulcast Calendar" -> AniListClient.getSimulcastSchedule(28, forceRefresh = forceRefresh)
+                    "Trending Now" -> AniListClient.getTrending(28, forceRefresh = forceRefresh)
+                    "Romance & CGDCT" -> AniListClient.browseCategory(genre = "Romance", tag = "Cute Girls Doing Cute Things", perPage = 40)
+                    "Music & Idols" -> AniListClient.browseCategory(genre = "Music", tag = "Idol", perPage = 40)
+                    "Slice of Life" -> AniListClient.browseCategory(genre = "Slice of Life", perPage = 40)
+                    "Action & Shounen" -> AniListClient.browseCategory(genre = "Action", perPage = 40)
+                    "Sci-Fi & Cyberpunk" -> AniListClient.browseCategory(genre = "Sci-Fi", tag = "Cyberpunk", perPage = 40)
+                    "Fantasy" -> AniListClient.browseCategory(genre = "Fantasy", perPage = 40)
+                    "Comedy" -> AniListClient.browseCategory(genre = "Comedy", perPage = 40)
+                    else -> AniListClient.getTrending(28, forceRefresh = forceRefresh)
                 }
             }.getOrNull()
         }
-        if (result == null) browseLoadFailed = true else browseItems = result
+        if (result == null) browseLoadFailed = true else browseItems = result.distinctBy(AnimeMedia::mediaId)
         browseLoading = false
     }
 
     fun triggerManualRefresh() {
         AnimeHomeShelfCache.clear()
         DesktopToastBus.emit("Refreshing...")
-        scope.launch { refreshDashboardAndLists() }
+        scope.launch { refreshDashboardAndLists(forceRefresh = true) }
     }
 
     SideEffect { onRegisterRefreshHandler(::triggerManualRefresh) }
 
-    LaunchedEffect(session.token, session.username, mediaRefreshTrigger) {
-        refreshDashboardAndLists()
+    LaunchedEffect(session.token, session.username) {
+        if (session.token.isBlank()) viewer = null
+        refreshDashboardAndLists(forceRefresh = false)
+    }
+
+    LaunchedEffect(mediaRefreshTrigger) {
+        if (mediaRefreshTrigger > 0) {
+            refreshListsOnly(forceRefresh = true)
+        }
+    }
+
+    // Automatically flush queued offline AniList updates on boot, sign-in, and periodic retries
+    val accountPendingCount = remember(pendingQueue, trackingAccounts) {
+        pendingQueue.count { trackingAccounts.forUpdate(it) != null }
+    }
+    LaunchedEffect(accountPendingCount > 0, trackingAccounts) {
+        if (accountPendingCount <= 0 || trackingAccounts.active == null) return@LaunchedEffect
+        while (isActive) {
+            val synced = runCatching { LocalLibraryStore.flushPendingQueue(context, trackingAccounts) }.getOrDefault(0)
+            if (synced > 0) {
+                refreshListsOnly(forceRefresh = true)
+                DesktopToastBus.emit("Synced $synced queued AniList update${if (synced == 1) "" else "s"}")
+            }
+            if (LocalLibraryStore.pendingQueue.value.none { trackingAccounts.forUpdate(it) != null }) break
+            delay(45_000L)
+        }
     }
 
     // Lazy-load Search browse category ONLY when Search tab is opened (prevents AniList 429 on boot!)
     val isSearchActive = currentRoute is DesktopScreenRoute.Tab && activeTab == MainTab.SEARCH
-    LaunchedEffect(isSearchActive, selectedBrowseCategory, librarySeeds.size) {
+    LaunchedEffect(isSearchActive, selectedBrowseCategory, librarySeeds.size, hentaiRecommendationSeeds.size, effectiveHideNsfw) {
         if (!isSearchActive) return@LaunchedEffect
-        loadBrowseCategory(selectedBrowseCategory)
+        loadBrowseCategory(selectedBrowseCategory, forceRefresh = false)
     }
 
     // What's New once per version + Remote Notice check
@@ -1032,6 +1163,7 @@ private fun NanamiRealAndroidDesktopApp(
     CompositionLocalProvider(
         LocalNanamiMiniplayerBottomPadding provides miniPad,
         LocalAniListComposerHost provides composerHost,
+        LocalDesktopCleanExit provides onExitApp,
         LocalTheaterTopBarActiveRequester provides if (isTheaterMode) theaterTopActiveRequester else null,
         LocalTheaterContentEntryBridge provides if (isTheaterMode) theaterContentEntryBridge else null
     ) {
@@ -1150,22 +1282,25 @@ private fun NanamiRealAndroidDesktopApp(
                                 },
                                 label = "Desktop screen transition"
                             ) { r ->
+                                screenStateHolder.SaveableStateProvider(r.stateKey) {
                                 when (r) {
                                     is DesktopScreenRoute.Anime -> {
-                                        AnimeDetailScreen(
-                                            media = r.media,
-                                            anilistToken = session.token,
-                                            anilistUsername = session.username,
-                                            prefs = prefs,
-                                            isActive = !isExpandedWatch,
-                                            hideNsfwContent = effectiveHideNsfw,
-                                            onBack = { popRoute() },
-                                            onMediaUpdated = { scope.launch { refreshDashboardAndLists() } },
-                                            onAnimeClick = ::openAnime,
-                                            onUserClick = ::openUser,
-                                            onLoginClick = ::openSignInOptions,
-                                            onStartPlayback = { playback -> playbackController.startPlayback(playback) }
-                                        )
+                                        if (!effectiveHideNsfw || r.media.isVisibleWithNsfwHidden) {
+                                            AnimeDetailScreen(
+                                                media = r.media,
+                                                anilistToken = session.token,
+                                                anilistUsername = session.username,
+                                                prefs = prefs,
+                                                isActive = r == currentRoute && !isExpandedWatch,
+                                                hideNsfwContent = effectiveHideNsfw,
+                                                onBack = { popRoute() },
+                                                onMediaUpdated = { scope.launch { refreshListsOnly(forceRefresh = true) } },
+                                                onAnimeClick = ::openAnime,
+                                                onUserClick = ::openUser,
+                                                onLoginClick = ::openSignInOptions,
+                                                onStartPlayback = { playback -> playbackController.startPlayback(playback) }
+                                            )
+                                        }
                                     }
 
                                     is DesktopScreenRoute.User -> {
@@ -1173,7 +1308,7 @@ private fun NanamiRealAndroidDesktopApp(
                                             username = r.username,
                                             anilistToken = session.token,
                                             viewerUsername = session.username,
-                                            isActive = !isExpandedWatch,
+                                            isActive = r == currentRoute && !isExpandedWatch,
                                             hideNsfwContent = effectiveHideNsfw,
                                             onBack = { popRoute() },
                                             onAnimeClick = ::openAnime,
@@ -1190,7 +1325,7 @@ private fun NanamiRealAndroidDesktopApp(
                                             simulcastList = simulcastList.filterNsfw(effectiveHideNsfw),
                                             activitiesList = emptyList(),
                                             isLoading = homeLoading,
-                                            onRefresh = { scope.launch { refreshDashboardAndLists() } },
+                                            onRefresh = { scope.launch { refreshDashboardAndLists(forceRefresh = true) } },
                                             onAnimeClick = ::openAnime,
                                             onUserClick = ::openUser,
                                             onOpenSocial = { selectTab(MainTab.SOCIAL) },
@@ -1203,29 +1338,29 @@ private fun NanamiRealAndroidDesktopApp(
                                         )
 
                                         MainTab.LISTS -> ProfileScreen(
-                                            allLists = mergedLists.mapValues { (_, entries) -> entries.filterNsfw(effectiveHideNsfw) },
+                                            allLists = visibleLists,
                                             anilistToken = session.token,
                                             prefs = prefs,
                                             hideNsfwContent = effectiveHideNsfw,
-                                            pendingSyncCount = pendingQueue.size,
+                                            pendingSyncCount = accountPendingCount,
                                             isSyncingQueue = isSyncingQueue,
                                             isLoading = listsLoading,
                                             loadFailed = listsLoadFailed,
-                                            onRetry = { scope.launch { refreshDashboardAndLists() } },
+                                            onRetry = { scope.launch { refreshListsOnly(forceRefresh = true) } },
                                             onLoginClick = ::openSignInOptions,
                                             onAnimeClick = ::openAnime,
-                                            onMediaUpdated = { scope.launch { refreshDashboardAndLists() } },
+                                            onMediaUpdated = { scope.launch { refreshListsOnly(forceRefresh = true) } },
                                             onStartPlayback = { playback -> playbackController.startPlayback(playback) }
                                         )
 
                                         MainTab.SEARCH -> SearchScreen(
                                             anilistToken = session.token,
                                             browseItems = browseItems.filterNsfw(effectiveHideNsfw),
-                                            hideNsfwContent = effectiveHideNsfw,
+                                            hideNsfwContent = hideNsfwSearch,
                                             nsfwEnabled = !effectiveHideNsfw,
                                             isBrowseLoading = browseLoading,
                                             browseLoadFailed = browseLoadFailed,
-                                            onRetryBrowse = { scope.launch { loadBrowseCategory(selectedBrowseCategory) } },
+                                            onRetryBrowse = { scope.launch { loadBrowseCategory(selectedBrowseCategory, forceRefresh = true) } },
                                             isLoggedIn = isLoggedIn,
                                             hasLocalSeeds = librarySeeds.isNotEmpty(),
                                             username = session.username.ifBlank { "Guest" },
@@ -1239,7 +1374,7 @@ private fun NanamiRealAndroidDesktopApp(
                                         MainTab.SOCIAL -> AniListSocialScreen(
                                             user = viewer,
                                             anilistToken = session.token,
-                                            hideNsfwContent = effectiveHideNsfw,
+                                            hideNsfwContent = hideNsfwActivities,
                                             isTabMode = true,
                                             onLoginClick = ::openSignInOptions,
                                             onBack = { popRoute() },
@@ -1261,15 +1396,15 @@ private fun NanamiRealAndroidDesktopApp(
                                             onToggleDoNotTrackNsfw = { v -> scope.launch { prefs.setDoNotTrackNsfw(v) } },
                                             nsfwAnilistAccountId = nsfwAnilistAccountId,
                                             onSelectNsfwAnilistAccount = { id -> scope.launch { prefs.setNsfwAnilistAccountId(id) } },
-                                            pendingSyncCount = pendingQueue.size,
+                                            pendingSyncCount = accountPendingCount,
                                             isSyncingQueue = isSyncingQueue,
                                             onSyncNow = {
                                                 scope.launch {
-                                                    isSyncingQueue = true
+                                                    manualSyncingQueue = true
                                                     val accs = prefs.trackingAccounts.first()
-                                                    LocalLibraryStore.flushPendingQueue(context, accs)
-                                                    refreshDashboardAndLists()
-                                                    isSyncingQueue = false
+                                                    val synced = LocalLibraryStore.flushPendingQueue(context, accs)
+                                                    if (synced > 0) refreshListsOnly(forceRefresh = true)
+                                                    manualSyncingQueue = false
                                                 }
                                             },
                                             offlineCount = completedOffline.size,
@@ -1316,6 +1451,7 @@ private fun NanamiRealAndroidDesktopApp(
                                             onLogoutClick = { scope.launch { prefs.clearAnilistSession(removeSavedAccount = true) } }
                                         )
                                     }
+                                }
                                 }
                             }
                         }
@@ -1594,8 +1730,7 @@ private fun handleGlobalKeyEvent(
     }
     if (navTriple != null && !activeWatch) {
         val inTheater = NanamiTheaterModeState.isTheaterMode.value
-        val isHoriz = event.key == Key.DirectionLeft || event.key == Key.DirectionRight
-        if (!inTheater && !(isTextInputRoute && isHoriz)) {
+        if (!inTheater && !isTextInputRoute) {
             return onNavKey(navTriple.first, navTriple.second, navTriple.third)
         }
         if (inTheater && !rootHasFocus) {

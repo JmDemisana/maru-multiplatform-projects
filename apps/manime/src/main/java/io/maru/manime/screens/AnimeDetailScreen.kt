@@ -217,52 +217,207 @@ fun AnimeDetailScreen(
 
     var isEntryLoading by remember(media.mediaId, trackingToken) { mutableStateOf(true) }
     var entryRetry by remember { mutableIntStateOf(0) }
-    LaunchedEffect(media.mediaId, trackingToken, trackingAccounts != null, entryRetry, hideNsfwContent) {
-        isEntryLoading = true
-        try {
-            if (trackingAccounts == null) return@LaunchedEffect
-            val detail = withContext(Dispatchers.IO) {
-                AniListClient.getMediaDetail(media.mediaId, trackingToken.ifBlank { null })
-            }
-            if (hideNsfwContent && !detail.isVisibleWithNsfwHidden) {
-                onBack()
-                return@LaunchedEffect
-            }
-            val isNsfw = isExplicitAdultAnime(detail.isAdult, detail.genres)
-            if (isNsfw != isNsfwForTracking) {
-                isNsfwForTracking = isNsfw
-                if (trackingAccounts?.forTitle(isNsfw)?.token.orEmpty() != trackingToken) return@LaunchedEffect
-            }
-            val queued = queuedUpdate()
-            val guestLocal = if (trackingToken.isBlank()) localEntries[media.mediaId] else null
+    var bundleRetry by remember(media.mediaId) { mutableIntStateOf(0) }
+    var streamingEpisodes by remember(media.mediaId) { mutableStateOf<List<StreamingEpisode>>(emptyList()) }
+    var castList by remember(media.mediaId) { mutableStateOf<List<CastMember>>(emptyList()) }
+    var isCastLoading by remember(media.mediaId) { mutableStateOf(true) }
+    var castLoadFailed by remember(media.mediaId) { mutableStateOf(false) }
+    var castLoadError by remember(media.mediaId) { mutableStateOf<Throwable?>(null) }
+    var retryCast by remember(media.mediaId) { mutableIntStateOf(0) }
+    var fetchedSimilarAnime by remember(media.mediaId) { mutableStateOf<List<AnimeMedia>>(emptyList()) }
+    val similarAnime = remember(fetchedSimilarAnime, hideNsfwContent) {
+        fetchedSimilarAnime.filterNsfw(hideNsfwContent)
+    }
+    var isSimilarLoading by remember(media.mediaId) { mutableStateOf(true) }
+    var similarLoadError by remember(media.mediaId) { mutableStateOf<Throwable?>(null) }
+    var retrySimilar by remember(media.mediaId) { mutableIntStateOf(0) }
+    var friendsStatus by remember(media.mediaId) { mutableStateOf<List<FriendAnimeStatus>>(emptyList()) }
+    var isFriendsLoading by remember(media.mediaId) { mutableStateOf(anilistToken.isNotBlank()) }
+    var friendsLoadError by remember(media.mediaId) { mutableStateOf<Throwable?>(null) }
+    var retryFriends by remember(media.mediaId) { mutableIntStateOf(0) }
+    var isEpisodeInfoLoading by remember(media.mediaId) { mutableStateOf(true) }
+    var rateLimitCountdownSec by remember(media.mediaId) { mutableIntStateOf(0) }
+    var animeMappings by remember(media.mediaId) { mutableStateOf<AnimeIdMappings?>(null) }
 
-            currentMedia = detail.copy(
-                hasEnglishDubCast = detail.hasEnglishDubCast || media.hasEnglishDubCast,
-                listStatus = when {
-                    queued != null && !queued.isWatchedAutoBump -> queued.status ?: detail.listStatus
-                    guestLocal != null -> guestLocal.listStatus
-                    else -> detail.listStatus
-                },
-                progress = when {
-                    queued != null && queued.isWatchedAutoBump -> maxOf(detail.progress, queued.progress ?: 0)
-                    queued != null -> queued.progress ?: detail.progress
-                    guestLocal != null -> guestLocal.progress
-                    else -> detail.progress
-                },
-                score = when {
-                    queued != null && queued.score != null -> queued.score
-                    guestLocal != null -> guestLocal.score
-                    else -> detail.score
+    // 1. Single bundled public GraphQL query for Detail + StreamingEpisodes + Cast + More Like This (12h disk-cached!)
+    LaunchedEffect(media.mediaId, bundleRetry, hideNsfwContent) {
+        isSimilarLoading = fetchedSimilarAnime.isEmpty()
+        isCastLoading = castList.isEmpty()
+        isEpisodeInfoLoading = true
+        castLoadFailed = false
+        castLoadError = null
+        similarLoadError = null
+        rateLimitCountdownSec = 0
+
+        launch { TorrentStreamService.loadOfflineVault(context) }
+
+        val bundleJob = launch {
+            try {
+                val bundle = withContext(Dispatchers.IO) {
+                    AniListClient.getAnimeDetailBundle(media.mediaId, forceRefresh = bundleRetry > 0)
                 }
-            ).let { if (queued?.isRemoval == true) it.withoutTrackingEntry() else it }
-            if (currentMedia.hasEnglishDubCast) {
-                KnownDubRegistry.recordKnownDub(currentMedia.mediaId, context)
+                if (hideNsfwContent && !bundle.media.isVisibleWithNsfwHidden) {
+                    onBack()
+                    return@launch
+                }
+                val isNsfw = isExplicitAdultAnime(bundle.media.isAdult, bundle.media.genres)
+                if (isNsfw != isNsfwForTracking) {
+                    isNsfwForTracking = isNsfw
+                }
+                val prev = currentMedia
+                val queued = queuedUpdate()
+                val guestLocal = if (trackingToken.isBlank()) localEntries[media.mediaId] else null
+
+                currentMedia = bundle.media.copy(
+                    hasEnglishDubCast = bundle.media.hasEnglishDubCast || prev.hasEnglishDubCast || media.hasEnglishDubCast,
+                    listEntryId = prev.listEntryId,
+                    listStatus = when {
+                        queued != null && !queued.isWatchedAutoBump -> queued.status ?: prev.listStatus
+                        guestLocal != null -> guestLocal.listStatus
+                        else -> prev.listStatus
+                    },
+                    progress = when {
+                        queued != null && queued.isWatchedAutoBump -> maxOf(prev.progress, queued.progress ?: 0)
+                        queued != null -> queued.progress ?: prev.progress
+                        guestLocal != null -> guestLocal.progress
+                        else -> prev.progress
+                    },
+                    score = when {
+                        queued != null && queued.score != null -> queued.score
+                        guestLocal != null -> guestLocal.score
+                        else -> prev.score
+                    },
+                    notes = prev.notes,
+                    isPrivate = prev.isPrivate,
+                    updatedAt = prev.updatedAt,
+                    createdAt = prev.createdAt
+                ).let { if (queued?.isRemoval == true) it.withoutTrackingEntry() else it }
+
+                streamingEpisodes = bundle.streamingEpisodes
+                castList = bundle.cast
+                fetchedSimilarAnime = bundle.similar
+                castLoadFailed = false
+                castLoadError = null
+                similarLoadError = null
+                if (currentMedia.hasEnglishDubCast) {
+                    KnownDubRegistry.recordKnownDub(currentMedia.mediaId, context)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (castList.isEmpty()) {
+                    castLoadFailed = true
+                    castLoadError = e
+                }
+                if (fetchedSimilarAnime.isEmpty()) {
+                    similarLoadError = e
+                }
+                if (isAniListRateLimitError(e)) {
+                    val secs = (e as? AniListRequestException)?.retryAfterSeconds
+                        ?: AniListClient.rateLimitCooldownRemainingSec().coerceAtLeast(15)
+                    rateLimitCountdownSec = secs.coerceAtLeast(1)
+                }
+            } finally {
+                isCastLoading = false
+                isSimilarLoading = false
+            }
+        }
+
+        // Wait briefly for bundle (instant on disk cache hit!) so seasonNodeCache is pre-seeded before getAnimeMappings.
+        bundleJob.join()
+        try {
+            animeMappings = withContext(Dispatchers.IO) {
+                CrunchyrollStreamEngine.getAnimeMappings(
+                    anilistId = currentMedia.mediaId,
+                    fallbackTitle = currentMedia.title,
+                    candidateTitles = currentMedia.candidateTitlesForStream,
+                    isAdult = isExplicitAdultAnime(currentMedia.isAdult, currentMedia.genres)
+                )
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (_: Exception) {}
+        isEpisodeInfoLoading = false
+    }
+
+    // Auto-retry countdown when Detail bundle hits HTTP 429
+    LaunchedEffect(media.mediaId, similarLoadError, castLoadError) {
+        val rateErr = (similarLoadError as? AniListRequestException)?.takeIf { it.status == 429 }
+            ?: (castLoadError as? AniListRequestException)?.takeIf { it.status == 429 }
+            ?: return@LaunchedEffect
+        if (rateLimitCountdownSec <= 0) {
+            rateLimitCountdownSec = (rateErr.retryAfterSeconds ?: AniListClient.rateLimitCooldownRemainingSec().coerceAtLeast(15)).coerceAtLeast(1)
+        }
+        while (rateLimitCountdownSec > 0) {
+            delay(1_000L)
+            rateLimitCountdownSec = (rateLimitCountdownSec - 1).coerceAtLeast(0)
+        }
+        if (similarLoadError != null || castLoadFailed) {
+            bundleRetry++
+        }
+    }
+
+    // 2. Single lightweight authenticated personal overlay (list entry + Friends Watching)
+    LaunchedEffect(media.mediaId, trackingToken, anilistToken, trackingAccounts != null, entryRetry, retryFriends, isNsfwForTracking) {
+        if (trackingAccounts == null) return@LaunchedEffect
+        val trackTok = trackingToken.ifBlank { null }
+        val socialTok = anilistToken.ifBlank { null }
+        if (trackTok == null && socialTok == null) {
+            isEntryLoading = false
+            isFriendsLoading = false
+            friendsStatus = emptyList()
+            friendsLoadError = null
+            return@LaunchedEffect
+        }
+        isEntryLoading = trackTok != null
+        isFriendsLoading = socialTok != null && friendsStatus.isEmpty()
+        friendsLoadError = null
+        try {
+            val overlay = withContext(Dispatchers.IO) {
+                AniListClient.getAnimePersonalOverlay(
+                    mediaId = media.mediaId,
+                    trackingToken = trackTok,
+                    socialToken = socialTok,
+                    forceRefresh = entryRetry > 0 || retryFriends > 0
+                )
+            }
+            if (trackTok != null) {
+                val le = overlay.listOverlay
+                val queued = queuedUpdate()
+                currentMedia = currentMedia.copy(
+                    listEntryId = le?.listEntryId,
+                    listStatus = when {
+                        queued != null && !queued.isWatchedAutoBump -> queued.status ?: le?.listStatus
+                        else -> le?.listStatus
+                    },
+                    progress = when {
+                        queued != null && queued.isWatchedAutoBump -> maxOf(le?.progress ?: 0, queued.progress ?: 0)
+                        queued != null -> queued.progress ?: (le?.progress ?: 0)
+                        else -> le?.progress ?: 0
+                    },
+                    score = when {
+                        queued != null && queued.score != null -> queued.score
+                        else -> le?.score
+                    },
+                    notes = le?.notes,
+                    isPrivate = le?.isPrivate ?: false,
+                    updatedAt = le?.updatedAt,
+                    createdAt = le?.createdAt
+                ).let { if (queued?.isRemoval == true) it.withoutTrackingEntry() else it }
+            }
+            if (socialTok != null) {
+                friendsStatus = overlay.friends
+                friendsLoadError = overlay.friendsLoadError
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (socialTok != null && friendsStatus.isEmpty()) {
+                friendsLoadError = e
+            }
         } finally {
             isEntryLoading = false
+            isFriendsLoading = false
         }
     }
 
@@ -279,8 +434,7 @@ fun AnimeDetailScreen(
     val userScoreFormat = trackingAccount?.scoreFormat ?: "POINT_100"
     var selectedAudioMode by remember(preferredAudioFlow) { mutableStateOf(preferredAudioFlow) }
 
-    var animeMappings by remember { mutableStateOf<AnimeIdMappings?>(null) }
-    var streamDubStatus by remember { mutableStateOf(StreamDubStatus()) }
+    var streamDubStatus by remember(media.mediaId) { mutableStateOf(StreamDubStatus()) }
     var dubSchedule by remember(currentMedia.mediaId) { mutableStateOf<DubScheduleInfo?>(null) }
     var countdownNowSec by remember { mutableLongStateOf(System.currentTimeMillis() / 1000L) }
     LaunchedEffect(Unit) {
@@ -489,83 +643,13 @@ fun AnimeDetailScreen(
         }
     }
 
-    var streamingEpisodes by remember { mutableStateOf<List<StreamingEpisode>>(emptyList()) }
-    var castList by remember(currentMedia.mediaId) { mutableStateOf<List<CastMember>>(emptyList()) }
-    var isCastLoading by remember(currentMedia.mediaId) { mutableStateOf(true) }
-    var castLoadFailed by remember(currentMedia.mediaId) { mutableStateOf(false) }
-    var castLoadError by remember(currentMedia.mediaId) { mutableStateOf<Throwable?>(null) }
-    var retryCast by remember(currentMedia.mediaId) { mutableIntStateOf(0) }
-    var fetchedSimilarAnime by remember { mutableStateOf<List<AnimeMedia>>(emptyList()) }
-    val similarAnime = remember(fetchedSimilarAnime, hideNsfwContent) {
-        fetchedSimilarAnime.filterNsfw(hideNsfwContent)
-    }
-    var isSimilarLoading by remember { mutableStateOf(true) }
-    var similarLoadError by remember(currentMedia.mediaId) { mutableStateOf<Throwable?>(null) }
-    var retrySimilar by remember(currentMedia.mediaId) { mutableIntStateOf(0) }
-    var friendsStatus by remember { mutableStateOf<List<FriendAnimeStatus>>(emptyList()) }
-    var isFriendsLoading by remember { mutableStateOf(true) }
-    var isEpisodeInfoLoading by remember { mutableStateOf(true) }
-
-    LaunchedEffect(currentMedia.mediaId) {
-        isSimilarLoading = true
-        isEpisodeInfoLoading = true
-        launch { TorrentStreamService.loadOfflineVault(context) }
-
-        val mappingsJob = launch {
-            try {
-                animeMappings = withContext(Dispatchers.IO) {
-                    CrunchyrollStreamEngine.getAnimeMappings(
-                        anilistId = currentMedia.mediaId,
-                        fallbackTitle = currentMedia.title,
-                        candidateTitles = currentMedia.candidateTitlesForStream,
-                        isAdult = isExplicitAdultAnime(currentMedia.isAdult, currentMedia.genres)
-                    )
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {}
-        }
-
-        val airingJob = launch {
-            try {
-                streamingEpisodes = withContext(Dispatchers.IO) {
-                    AniListClient.getStreamingEpisodes(currentMedia.mediaId)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                streamingEpisodes = emptyList()
-            }
-        }
-        launch {
-            mappingsJob.join()
-            airingJob.join()
-            isEpisodeInfoLoading = false
-        }
-        launch {
-            similarLoadError = null
-            try {
-                fetchedSimilarAnime = withContext(Dispatchers.IO) {
-                    AniListClient.getSimilarAnime(currentMedia.mediaId)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                fetchedSimilarAnime = emptyList()
-                similarLoadError = e
-            } finally {
-                isSimilarLoading = false
-            }
-        }
-    }
-
-    LaunchedEffect(currentMedia.mediaId, retrySimilar) {
+    LaunchedEffect(media.mediaId, retrySimilar) {
         if (retrySimilar == 0) return@LaunchedEffect
         isSimilarLoading = true
         similarLoadError = null
         try {
             fetchedSimilarAnime = withContext(Dispatchers.IO) {
-                AniListClient.getSimilarAnime(currentMedia.mediaId)
+                AniListClient.getSimilarAnime(media.mediaId, forceRefresh = true)
             }
         } catch (e: CancellationException) {
             throw e
@@ -577,13 +661,14 @@ fun AnimeDetailScreen(
         }
     }
 
-    LaunchedEffect(currentMedia.mediaId, retryCast, anilistToken) {
+    LaunchedEffect(media.mediaId, retryCast) {
+        if (retryCast == 0) return@LaunchedEffect
         isCastLoading = true
         castLoadFailed = false
         castLoadError = null
         try {
             castList = withContext(Dispatchers.IO) {
-                AniListClient.getCast(currentMedia.mediaId, anilistToken.ifBlank { null })
+                AniListClient.getCast(media.mediaId, forceRefresh = true)
             }
         } catch (e: CancellationException) {
             throw e
@@ -637,23 +722,6 @@ fun AnimeDetailScreen(
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {}
-    }
-
-    LaunchedEffect(media.mediaId, anilistToken, anilistUsername) {
-        friendsStatus = emptyList()
-        isFriendsLoading = anilistToken.isNotBlank()
-        if (anilistToken.isNotBlank()) {
-            try {
-                friendsStatus = withContext(Dispatchers.IO) {
-                    AniListClient.getFriendsMediaStatus(media.mediaId, anilistToken)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                friendsStatus = emptyList()
-            }
-        }
-        isFriendsLoading = false
     }
 
     val isReleasing = currentMedia.status?.equals("RELEASING", ignoreCase = true) == true
@@ -804,7 +872,6 @@ fun AnimeDetailScreen(
                     val awaitingSync = LocalLibraryStore.pendingQueue.value.any {
                         it.mediaId == previous.mediaId && it.belongsTo(account)
                     }
-                    if (!awaitingSync) entryRetry++
                     onMediaUpdated(localSaved)
                     Toast.makeText(
                         context,
@@ -1439,6 +1506,21 @@ fun AnimeDetailScreen(
                                 Text("Friends Watching", fontSize = 15.5.sp, fontWeight = FontWeight.ExtraBold, color = Color.White)
                                 if (isFriendsLoading) {
                                     Text("Loading friends activity…", fontSize = 12.sp, color = MaruTextMuted)
+                                } else if (friendsLoadError != null && friendsStatus.isEmpty()) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text(
+                                            text = describeAniListFailure(friendsLoadError, "Couldn't load friends activity right now."),
+                                            fontSize = 12.sp,
+                                            color = MaruTextMuted
+                                        )
+                                        TextButton(
+                                            onClick = { retryFriends++ },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                            modifier = Modifier.nanamiFocusHighlight(CrunchyOrange, cornerRadius = 6.dp)
+                                        ) {
+                                            Text("Try again", color = CrunchyOrange, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
                                 } else if (friendsStatus.isEmpty()) {
                                     Text("No recent friends activity for this anime.", fontSize = 12.sp, color = MaruTextMuted)
                                 } else {
@@ -1947,7 +2029,11 @@ fun AnimeDetailScreen(
                                                 ) {
                                                     Text(
                                                         text = if (castLoadFailed) {
-                                                            describeAniListFailure(castLoadError, "Couldn't load voice cast right now.")
+                                                            describeAniListFailure(
+                                                                castLoadError,
+                                                                "Couldn't load voice cast right now.",
+                                                                countdownSeconds = rateLimitCountdownSec.takeIf { it > 0 }
+                                                            )
                                                         } else {
                                                             "No voice cast listed yet."
                                                         },
@@ -2089,7 +2175,11 @@ fun AnimeDetailScreen(
                                         ) {
                                             Text(
                                                 text = if (similarLoadError != null) {
-                                                    describeAniListFailure(similarLoadError, "Couldn't load similar anime right now.")
+                                                    describeAniListFailure(
+                                                        similarLoadError,
+                                                        "Couldn't load similar anime right now.",
+                                                        countdownSeconds = rateLimitCountdownSec.takeIf { it > 0 }
+                                                    )
                                                 } else {
                                                     "No similar anime listed yet."
                                                 },
@@ -3317,6 +3407,20 @@ fun AnimeDetailScreen(
                                     Text("Friends Watching", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = Color.White)
                                     if (isFriendsLoading) {
                                         Text("Loading friends activity…", fontSize = 12.5.sp, color = MaruTextMuted)
+                                    } else if (friendsLoadError != null && friendsStatus.isEmpty()) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text(
+                                                text = describeAniListFailure(friendsLoadError, "Couldn't load friends activity right now."),
+                                                fontSize = 12.5.sp,
+                                                color = MaruTextMuted
+                                            )
+                                            TextButton(
+                                                onClick = { retryFriends++ },
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                            ) {
+                                                Text("Try again", color = CrunchyOrange, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                        }
                                     } else if (friendsStatus.isEmpty()) {
                                         Text("No recent friends activity for this anime.", fontSize = 12.5.sp, color = MaruTextMuted)
                                     } else {
@@ -3355,21 +3459,43 @@ fun AnimeDetailScreen(
                                 }
                             }
 
-                            if (similarAnime.isNotEmpty()) {
+                            if (similarAnime.isNotEmpty() || isSimilarLoading || similarLoadError != null) {
                                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Text("More Like This", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = Color.White)
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .horizontalScroll(rememberScrollState()),
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                    ) {
-                                        similarAnime.forEach { sim ->
-                                            PosterCard(
-                                                media = sim,
-                                                onClick = { onAnimeClick(sim) },
-                                                modifier = Modifier.width(136.dp)
+                                    if (isSimilarLoading && similarAnime.isEmpty()) {
+                                        Text("Loading similar anime…", fontSize = 12.5.sp, color = MaruTextMuted)
+                                    } else if (similarAnime.isEmpty() && similarLoadError != null) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text(
+                                                text = describeAniListFailure(
+                                                    similarLoadError,
+                                                    "Couldn't load similar anime right now.",
+                                                    countdownSeconds = rateLimitCountdownSec.takeIf { it > 0 }
+                                                ),
+                                                fontSize = 12.5.sp,
+                                                color = MaruTextMuted
                                             )
+                                            TextButton(
+                                                onClick = { retrySimilar++ },
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                            ) {
+                                                Text("Try again", color = CrunchyOrange, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                        }
+                                    } else {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            similarAnime.forEach { sim ->
+                                                PosterCard(
+                                                    media = sim,
+                                                    onClick = { onAnimeClick(sim) },
+                                                    modifier = Modifier.width(136.dp)
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -3387,8 +3513,31 @@ fun AnimeDetailScreen(
                         }
                     } else if (castList.isEmpty()) {
                         item(key = "cast_empty") {
-                            Box(modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp), contentAlignment = Alignment.Center) {
-                                Text("No voice cast listed yet.", color = MaruTextMuted, fontSize = 13.sp)
+                            Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 48.dp), contentAlignment = Alignment.Center) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = if (castLoadFailed) {
+                                            describeAniListFailure(
+                                                castLoadError,
+                                                "Couldn't load voice cast right now.",
+                                                countdownSeconds = rateLimitCountdownSec.takeIf { it > 0 }
+                                            )
+                                        } else {
+                                            "No voice cast listed yet."
+                                        },
+                                        color = MaruTextMuted,
+                                        fontSize = 13.sp,
+                                        textAlign = TextAlign.Center
+                                    )
+                                    if (castLoadFailed) {
+                                        TextButton(onClick = { retryCast++ }) {
+                                            Text("Try again", color = CrunchyOrange, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
                             }
                         }
                     } else {

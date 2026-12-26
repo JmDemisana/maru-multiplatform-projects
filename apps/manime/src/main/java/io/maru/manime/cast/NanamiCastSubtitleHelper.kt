@@ -197,13 +197,15 @@ internal object NanamiCastSubtitleHelper {
     }
 
     internal fun loadOfflineVttFiles(videoFile: File, cacheDir: File): List<OfflineVttSubtitleFile> {
+        val sidecarFile = subtitleSidecarFile(videoFile)
         val sidecars = loadDownloadedSidecars(videoFile)
         if (sidecars.isEmpty()) return emptyList()
+        val sidecarMtime = sidecarFile.lastModified()
         val subDir = File(cacheDir, "offline_subs/${videoFile.name.hashCode().toUInt()}").apply { mkdirs() }
         return sidecars.mapNotNull { sidecar ->
             runCatching {
                 val outFile = File(subDir, "sub_${sidecar.id}.vtt")
-                if (!outFile.isFile || outFile.length() == 0L) {
+                if (!outFile.isFile || outFile.length() == 0L || (sidecarMtime > 0L && outFile.lastModified() < sidecarMtime)) {
                     outFile.writeText(sidecar.vttContent, Charsets.UTF_8)
                 }
                 OfflineVttSubtitleFile(

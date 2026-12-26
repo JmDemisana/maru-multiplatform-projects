@@ -22,10 +22,14 @@ import io.maru.manime.desktop.engine.DesktopPlatform
 import io.maru.manime.desktop.engine.DesktopStore
 import io.maru.manime.tv.nanamiFocusHighlight
 import kotlinx.coroutines.launch
+import kotlin.system.exitProcess
+
+internal val LocalDesktopCleanExit = staticCompositionLocalOf<(() -> Unit)?> { null }
 
 @Composable
 internal fun NanamiSupportActions() {
     val context = LocalContext.current
+    val cleanExit = LocalDesktopCleanExit.current
     val scope = rememberCoroutineScope()
     var checking by remember { mutableStateOf(false) }
     var installing by remember { mutableStateOf(false) }
@@ -66,7 +70,7 @@ internal fun NanamiSupportActions() {
                             NanamiUpdater.download(context, rel) { p -> progress = p }
                         }.onSuccess {
                             statusText = "Launching installer for ${formatNanamiVersionLabel(rel.version)}..."
-                            System.exit(0)
+                            cleanExit?.invoke() ?: exitProcess(0)
                         }.onFailure { err ->
                             installing = false
                             statusText = "Install failed: ${err.message ?: "Error"}"

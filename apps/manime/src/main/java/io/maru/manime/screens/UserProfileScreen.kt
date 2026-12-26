@@ -81,9 +81,10 @@ fun UserProfileScreen(
     var watchlistLoadError by remember(username, token) { mutableStateOf<Throwable?>(null) }
     var retryWatchlist by remember { mutableIntStateOf(0) }
     var followersRevision by remember { mutableIntStateOf(0) }
-    val showPeople = isActive && selectedTab != 0
-    val following = rememberProfilePeople(profile?.id, AniListPeopleList.FOLLOWING, token, showPeople)
-    val followers = rememberProfilePeople(profile?.id, AniListPeopleList.FOLLOWERS, token, showPeople, followersRevision)
+    val showFollowing = isActive && selectedTab == 1
+    val showFollowers = isActive && selectedTab == 2
+    val following = rememberProfilePeople(profile?.id, AniListPeopleList.FOLLOWING, token, showFollowing)
+    val followers = rememberProfilePeople(profile?.id, AniListPeopleList.FOLLOWERS, token, showFollowers, followersRevision)
 
     androidx.activity.compose.BackHandler(enabled = isActive) {
         onBack()

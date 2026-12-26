@@ -41,7 +41,8 @@ data class AnimeIdMappings(
     val kitsuEpisodeCount: Int? = null,
     val kitsuUsesPrequelOffset: Boolean = false,
     val combinedRootKitsuId: String? = null,
-    val kitsuSegments: List<KitsuEpisodeSegment> = emptyList()
+    val kitsuSegments: List<KitsuEpisodeSegment> = emptyList(),
+    val hasSeasonContext: Boolean = true
 )
 
 data class CrunchyEpisodeMeta(
@@ -120,8 +121,8 @@ object CrunchyrollStreamEngine {
     private val seedersPattern = Pattern.compile("(?:👤|seeders|seeds|peers)\\s*:?\\s*(\\d+)|(\\d+)\\s*(?:seed|👤|peers)")
 
     /**
-     * Checks live Torrentio/Kitsu streams for Episode 1 to detect if Dual-Audio / Multi-Audio / Dubbed
-     * streams exist even when AniList hasn't cataloged the dub yet!
+     * Lightweight, zero-AniList dub check: inspects AniSchedule first, then api.ani.zip + Torrentio
+     * for Episode 1 Dual-Audio / Dub streams without calling AniListClient.getSeasonContext or Nyaa RSS.
      */
     suspend fun checkStreamDubAvailability(
         anilistId: Int,
@@ -132,38 +133,62 @@ object CrunchyrollStreamEngine {
         isAdult: Boolean = false,
         genres: List<String> = emptyList()
     ): StreamDubStatus = withContext(Dispatchers.IO) {
+        if (isExplicitAdultAnime(isAdult, genres)) return@withContext StreamDubStatus()
         val cacheKey = anilistId to episodeNum
         dubStatusCache[cacheKey]?.let { (cachedAt, status) ->
             if (System.nanoTime() - cachedAt < dubCacheNanos) return@withContext status
         }
         try {
-            val streams = resolveRankedStreams(
-                anilistId = anilistId,
-                animeTitle = animeTitle,
-                episodeNum = episodeNum,
-                preferredAudio = "DUB",
-                isMovie = isMovie,
-                altTitles = altTitles,
-                isAdult = isAdult,
-                genres = genres
-            )
-            val dubStreams = streams.filter {
-                (it.audioType == "DUAL_AUDIO" || it.audioType == "DUB") &&
-                    (!it.isTorrent || (it.seeders ?: 1) > 0)
+            val schedule = runCatching { AniScheduleRepository.getDubSchedule(anilistId) }.getOrNull()
+            if (schedule != null && (!schedule.unaired || (schedule.dubbedUpToEpisode ?: 0) >= episodeNum)) {
+                val status = StreamDubStatus(hasStreamDubOrDual = true, detectedLanguages = listOf("English Dub"))
+                io.maru.manime.KnownDubRegistry.recordKnownDub(anilistId)
+                dubStatusCache[cacheKey] = System.nanoTime() to status
+                return@withContext status
             }
-            val hasDub = dubStreams.isNotEmpty()
+
+            val mappings = getAnimeMappings(
+                anilistId = anilistId,
+                fallbackTitle = animeTitle,
+                includeEpisodeMetadata = false,
+                candidateTitles = altTitles,
+                isAdult = false,
+                skipAniListSeasonContext = true
+            )
+            val lookups = streamLookups(mappings, episodeNum, isMovie).take(2)
+            if (lookups.isEmpty()) return@withContext StreamDubStatus()
+
+            var foundAnyStreams = false
+            var hasDub = false
             val langs = mutableSetOf<String>()
-            for (s in dubStreams) {
-                val raw = listOfNotNull(s.filename, s.sourceName).joinToString(" ").lowercase()
-                if (s.audioType == "DUAL_AUDIO" || raw.contains("dual")) {
-                    langs.add("English / Dual Audio")
-                } else {
-                    langs.add("English Dub")
+            for ((type, id, _) in lookups) {
+                val rawStreams = try {
+                    builtinStreamProvider.getStreams(type, id)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    emptyList()
                 }
+                if (rawStreams.isNotEmpty()) foundAnyStreams = true
+                for (s in rawStreams) {
+                    val combinedText = listOfNotNull(s.name, s.title, s.filename).joinToString(" ")
+                    val audio = detectAudioType(combinedText)
+                    val seeds = detectSeeders(combinedText)
+                    val seeded = s.url != null || (seeds ?: 1) > 0
+                    if (seeded && (audio == "DUAL_AUDIO" || audio == "DUB")) {
+                        hasDub = true
+                        if (audio == "DUAL_AUDIO" || combinedText.contains("dual", ignoreCase = true)) {
+                            langs.add("English / Dual Audio")
+                        } else {
+                            langs.add("English Dub")
+                        }
+                    }
+                }
+                if (hasDub) break
             }
             val status = StreamDubStatus(hasStreamDubOrDual = hasDub, detectedLanguages = langs.toList())
             if (hasDub) io.maru.manime.KnownDubRegistry.recordKnownDub(anilistId)
-            if (streams.isNotEmpty()) dubStatusCache[cacheKey] = System.nanoTime() to status
+            if (foundAnyStreams) dubStatusCache[cacheKey] = System.nanoTime() to status
             status
         } catch (e: CancellationException) {
             throw e
@@ -181,7 +206,8 @@ object CrunchyrollStreamEngine {
         fallbackTitle: String = "",
         includeEpisodeMetadata: Boolean = true,
         candidateTitles: List<String> = emptyList(),
-        isAdult: Boolean = false
+        isAdult: Boolean = false,
+        skipAniListSeasonContext: Boolean = false
     ): AnimeIdMappings = withContext(Dispatchers.IO) {
         val prioritizedTitles = (candidateTitles + listOf(fallbackTitle))
             .map { it.trim() }
@@ -190,9 +216,9 @@ object CrunchyrollStreamEngine {
         val primaryFallback = prioritizedTitles.firstOrNull().orEmpty()
         val cacheKey = MappingCacheKey(anilistId, isAdult)
         val lock = mappingLocks[anilistId and (mappingLocks.size - 1)]
-        val mappings = cachedMappings(cacheKey, primaryFallback) ?: lock.withLock {
-            cachedMappings(cacheKey, primaryFallback)
-                ?: fetchAnimeMappings(anilistId, prioritizedTitles, isAdult).also {
+        val mappings = cachedMappings(cacheKey, primaryFallback, requireSeasonContext = !skipAniListSeasonContext) ?: lock.withLock {
+            cachedMappings(cacheKey, primaryFallback, requireSeasonContext = !skipAniListSeasonContext)
+                ?: fetchAnimeMappings(anilistId, prioritizedTitles, isAdult, skipAniListSeasonContext).also {
                     if (it.hasSourceIds() || primaryFallback.isNotBlank()) {
                         mappingCache[cacheKey] = System.nanoTime() to it
                     }
@@ -214,8 +240,13 @@ object CrunchyrollStreamEngine {
 
     private fun AnimeIdMappings.hasSourceIds(): Boolean = kitsuId != null || imdbId != null || combinedRootKitsuId != null
 
-    private fun cachedMappings(cacheKey: MappingCacheKey, fallbackTitle: String): AnimeIdMappings? {
+    private fun cachedMappings(
+        cacheKey: MappingCacheKey,
+        fallbackTitle: String,
+        requireSeasonContext: Boolean = true
+    ): AnimeIdMappings? {
         mappingCache[cacheKey]?.let { (cachedAt, mappings) ->
+            if (requireSeasonContext && !mappings.hasSeasonContext) return null
             val maxAge = if (mappings.hasSourceIds() || mappings.episodes.isNotEmpty()) {
                 mappingCacheNanos
             } else if (fallbackTitle.isNotBlank()) {
@@ -229,7 +260,8 @@ object CrunchyrollStreamEngine {
     private suspend fun fetchAnimeMappings(
         anilistId: Int,
         prioritizedTitles: List<String>,
-        isAdult: Boolean
+        isAdult: Boolean,
+        skipAniListSeasonContext: Boolean = false
     ): AnimeIdMappings {
         var kitsuId: String? = null
         var malId: Int? = null
@@ -314,13 +346,22 @@ object CrunchyrollStreamEngine {
             kitsuId = resolveKitsuIdByTitles(prioritizedTitles)
         }
 
-        // Resolve combined / split season context across AniList prequels & Kitsu
-        val seasonCtx = if (!isAdult && anilistId > 0) {
+        // Resolve combined / split season context across AniList prequels & Kitsu.
+        // Skip AniList prequel walks completely during lightweight background dub checks, or when
+        // ani.zip already confirmed Season 1 with a Kitsu ID and no explicit later season in title.
+        val titleExplicitSeason = extractExplicitSeasonFromTitle(*prioritizedTitles.toTypedArray())
+        val aniZipConfirmedSeason1 = !kitsuId.isNullOrBlank() &&
+            titleExplicitSeason == null &&
+            rawEpisodesList.any { it.hasExplicitSeason && it.seasonNumber == 1 } &&
+            rawEpisodesList.none { it.hasExplicitSeason && it.seasonNumber > 1 }
+        val resolvedSeasonContext = !skipAniListSeasonContext
+        val seasonCtx = if (!skipAniListSeasonContext && !aniZipConfirmedSeason1 && !isAdult && anilistId > 0) {
             AniListClient.getSeasonContext(anilistId)
         } else {
             AniListSeasonContext(
                 mediaId = anilistId,
-                inferredSeasonNumber = extractExplicitSeasonFromTitle(*prioritizedTitles.toTypedArray()) ?: 1
+                inferredSeasonNumber = titleExplicitSeason ?: 1,
+                totalEpisodes = epCount
             )
         }
 
@@ -381,7 +422,8 @@ object CrunchyrollStreamEngine {
             kitsuEpisodeCount = kitsuEpCount,
             kitsuUsesPrequelOffset = kitsuUsesPrequelOffset,
             combinedRootKitsuId = combinedRootKitsuId,
-            kitsuSegments = kitsuSegments
+            kitsuSegments = kitsuSegments,
+            hasSeasonContext = resolvedSeasonContext
         )
     }
 

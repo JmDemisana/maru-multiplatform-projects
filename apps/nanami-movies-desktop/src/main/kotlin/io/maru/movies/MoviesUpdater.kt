@@ -23,13 +23,17 @@ internal object MoviesUpdater {
 
     suspend fun checkStableUpdate(): MoviesUpdate? = withContext(Dispatchers.IO) {
         val res = runCatching {
-            MoviesDesktopUpdater.checkForUpdate(MoviesDesktopBuildInfo.VERSION_NAME, rotatorChannel = false)
+            MoviesDesktopUpdater.checkForUpdate(
+                currentVersion = MoviesDesktopBuildInfo.VERSION_NAME,
+                rotatorChannel = false,
+                currentVersionCode = MoviesDesktopBuildInfo.VERSION_CODE
+            )
         }.getOrNull() ?: return@withContext null
         if (!res.available) return@withContext null
         MoviesUpdate(
             tag = res.tag,
             name = res.version,
-            code = MoviesDesktopBuildInfo.VERSION_CODE + 1L,
+            code = res.versionCode.takeIf { it > 0L } ?: (MoviesDesktopBuildInfo.VERSION_CODE + 1L),
             sha256 = res.expectedSha256.orEmpty(),
             downloadUrl = res.downloadUrl
         )
@@ -37,13 +41,17 @@ internal object MoviesUpdater {
 
     suspend fun checkRotatorUpdate(): MoviesUpdate? = withContext(Dispatchers.IO) {
         val res = runCatching {
-            MoviesDesktopUpdater.checkForUpdate(MoviesDesktopBuildInfo.VERSION_NAME, rotatorChannel = true)
+            MoviesDesktopUpdater.checkForUpdate(
+                currentVersion = MoviesDesktopBuildInfo.VERSION_NAME,
+                rotatorChannel = true,
+                currentVersionCode = MoviesDesktopBuildInfo.VERSION_CODE
+            )
         }.getOrNull() ?: return@withContext null
         if (!res.available) return@withContext null
         MoviesUpdate(
             tag = res.tag,
             name = res.version,
-            code = MoviesDesktopBuildInfo.VERSION_CODE + 1L,
+            code = res.versionCode.takeIf { it > 0L } ?: (MoviesDesktopBuildInfo.VERSION_CODE + 1L),
             sha256 = res.expectedSha256.orEmpty(),
             downloadUrl = res.downloadUrl
         )

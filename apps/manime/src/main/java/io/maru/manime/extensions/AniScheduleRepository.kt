@@ -98,6 +98,11 @@ internal object AniScheduleRepository {
             ?: malId?.let { cachedByMalId[it] }
     }
 
+    suspend fun getAllDubbedAniListIds(): Set<Int> {
+        ensureLoaded()
+        return cachedByAniListId.keys
+    }
+
     private suspend fun ensureLoaded() {
         val now = System.currentTimeMillis()
         if (cachedByAniListId.isNotEmpty() && now - lastLoadedAtMs < CACHE_TTL_MS) return

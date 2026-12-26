@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -53,8 +54,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.*
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
+import coil3.disk.DiskCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
+import okio.Path.Companion.toOkioPath
 import io.maru.manime.auth.NanamiQrAuthDialog
 import io.maru.manime.desktop.engine.DesktopGamepadInput
 import io.maru.manime.desktop.engine.GamepadAction
@@ -95,10 +98,14 @@ import kotlin.math.abs
 
 private sealed interface MoviesDesktopRoute {
     val depth: Int
+    val stateKey: String
     data class Tab(val tab: MoviesDesktopTab) : MoviesDesktopRoute {
         override val depth: Int = 0
+        override val stateKey: String = "tab_${tab.name}"
     }
-    data class Detail(val title: MovieTitle, override val depth: Int, val navId: Long) : MoviesDesktopRoute
+    data class Detail(val title: MovieTitle, override val depth: Int, val navId: Long) : MoviesDesktopRoute {
+        override val stateKey: String = "detail_${title.imdbId}_$navId"
+    }
 }
 
 private object MoviesCrashLogger {
@@ -149,11 +156,18 @@ fun main() {
             .build()
         ImageLoader.Builder(ctx)
             .components { add(OkHttpNetworkFetcherFactory(callFactory = { imgHttp })) }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(File(MoviesDesktopStore.appDataDir(), "cache/images").also { it.mkdirs() }.toOkioPath())
+                    .maxSizeBytes(250L * 1024L * 1024L)
+                    .build()
+            }
             .crossfade(true)
             .build()
     }
 
     val desktopContext = Context()
+    MoviesCatalog.initDiskCache(desktopContext.cacheDir)
     val catalog = MoviesCatalog()
     val library = MovieLibrary(desktopContext)
     val simkl = Simkl(desktopContext)
@@ -214,9 +228,11 @@ fun main() {
 
         var volumeHudState by remember { mutableStateOf<MoviesDeviceVolumeState?>(null) }
         var volumeHudTick by remember { mutableStateOf(0L) }
+        var volumeSetJob by remember { mutableStateOf<Job?>(null) }
 
         fun adjustDeviceVolume(up: Boolean) {
-            appScope.launch(Dispatchers.IO) {
+            volumeSetJob?.cancel()
+            volumeSetJob = appScope.launch(Dispatchers.IO) {
                 val updated = MoviesDesktopPlatform.stepSystemVolume(up = up)
                 withContext(Dispatchers.Main) {
                     if (updated != null) {
@@ -228,8 +244,13 @@ fun main() {
         }
 
         fun setDeviceVolumePercent(pct: Int) {
-            appScope.launch(Dispatchers.IO) {
-                val updated = MoviesDesktopPlatform.setSystemVolumePercent(pct)
+            val clamped = pct.coerceIn(0, 100)
+            volumeHudState = MoviesDeviceVolumeState(percent = clamped, muted = clamped == 0)
+            volumeHudTick = System.currentTimeMillis()
+            volumeSetJob?.cancel()
+            volumeSetJob = appScope.launch(Dispatchers.IO) {
+                delay(24L)
+                val updated = MoviesDesktopPlatform.setSystemVolumePercent(clamped)
                 withContext(Dispatchers.Main) {
                     if (updated != null) {
                         volumeHudState = updated
@@ -240,7 +261,8 @@ fun main() {
         }
 
         fun toggleDeviceMute() {
-            appScope.launch(Dispatchers.IO) {
+            volumeSetJob?.cancel()
+            volumeSetJob = appScope.launch(Dispatchers.IO) {
                 val updated = MoviesDesktopPlatform.toggleSystemMute()
                 withContext(Dispatchers.Main) {
                     if (updated != null) {
@@ -369,7 +391,9 @@ fun main() {
                     AWTEvent.MOUSE_EVENT_MASK or AWTEvent.MOUSE_MOTION_EVENT_MASK or AWTEvent.KEY_EVENT_MASK
                 )
             }
-            DesktopGamepadInput.start { action ->
+            DesktopGamepadInput.start(
+                isWindowFocused = { awtWindowRef.value?.isActive == true }
+            ) { action ->
                 appScope.launch {
                     val ws = playbackController.session.value
                     val activeVideoStage = ws != null && !ws.isMinimized && !ws.isPip && !ws.clipStudioOpen && !ws.settingsSheetOpen && !ws.theaterEpisodesOpen
@@ -645,6 +669,7 @@ private fun NanamiMoviesDesktopApp(
     var nextNavId by remember { mutableStateOf(1L) }
     val currentRoute = routeStack.lastOrNull() ?: MoviesDesktopRoute.Tab(MoviesDesktopTab.HOME)
     val activeTab = (currentRoute as? MoviesDesktopRoute.Tab)?.tab ?: MoviesDesktopTab.HOME
+    val screenStateHolder = rememberSaveableStateHolder()
 
     var hideMature by remember { mutableStateOf(MoviesPreferences.hideMature(context)) }
     var doNotTrackMature by remember { mutableStateOf(MoviesPreferences.doNotTrackMature(context)) }
@@ -809,6 +834,19 @@ private fun NanamiMoviesDesktopApp(
     }
     val activeDownloadCount = remember(downloads) { downloads.count { it.isInProgressOrWaiting } }
 
+    LaunchedEffect(hideMature, routeStack, watchSession) {
+        if (hideMature) {
+            val hiddenRoutes = routeStack.filterIsInstance<MoviesDesktopRoute.Detail>().filter { it.title.isMature }
+            if (hiddenRoutes.isNotEmpty()) {
+                hiddenRoutes.forEach { screenStateHolder.removeState(it.stateKey) }
+                routeStack = (routeStack - hiddenRoutes.toSet()).ifEmpty { listOf(MoviesDesktopRoute.Tab(MoviesDesktopTab.HOME)) }
+            }
+            if (watchSession != null && watchSession!!.title.isMature) {
+                playbackController.closeSession()
+            }
+        }
+    }
+
     fun openDetail(title: MovieTitle) {
         if (hideMature && title.isMature) return
         if (watchSession != null && !watchSession!!.isMinimized) {
@@ -822,6 +860,7 @@ private fun NanamiMoviesDesktopApp(
         if (watchSession != null && !watchSession!!.isMinimized) {
             if (NanamiTheaterModeState.isTheaterMode.value) playbackController.closeSession() else playbackController.minimize()
         }
+        routeStack.drop(1).forEach { screenStateHolder.removeState(it.stateKey) }
         routeStack = listOf(MoviesDesktopRoute.Tab(tab))
     }
 
@@ -833,6 +872,7 @@ private fun NanamiMoviesDesktopApp(
 
     fun popRoute(): Boolean {
         if (routeStack.size > 1) {
+            routeStack.lastOrNull()?.let { screenStateHolder.removeState(it.stateKey) }
             routeStack = routeStack.dropLast(1)
             return true
         }
@@ -1049,6 +1089,7 @@ private fun NanamiMoviesDesktopApp(
 
     CompositionLocalProvider(
         LocalNanamiMiniplayerBottomPadding provides miniPad,
+        LocalMoviesDesktopCleanExit provides onExitApp,
         LocalTheaterTopBarActiveRequester provides if (isTheaterMode) theaterTopActiveRequester else null,
         LocalTheaterContentEntryBridge provides if (isTheaterMode) theaterContentEntryBridge else null
     ) {
@@ -1189,6 +1230,7 @@ private fun NanamiMoviesDesktopApp(
                                 },
                                 label = "Movies desktop screen transition"
                             ) { r ->
+                                screenStateHolder.SaveableStateProvider(r.stateKey) {
                                 when (r) {
                                     is MoviesDesktopRoute.Detail -> {
                                         MovieDetails(
@@ -1307,6 +1349,7 @@ private fun NanamiMoviesDesktopApp(
                                             onPreferredQuality = { preferredQuality = it; MoviesPreferences.setPreferredQuality(context, it) }
                                         )
                                     }
+                                }
                                 }
                             }
                         }
@@ -1563,8 +1606,7 @@ private fun handleMoviesGlobalKeyEvent(
     }
     if (navTriple != null && !activeWatch) {
         val inTheater = NanamiTheaterModeState.isTheaterMode.value
-        val isHoriz = event.key == Key.DirectionLeft || event.key == Key.DirectionRight
-        if (!inTheater && !(isTextInputRoute && isHoriz)) {
+        if (!inTheater && !isTextInputRoute) {
             return onNavKey(navTriple.first, navTriple.second, navTriple.third)
         }
         if (inTheater && !rootHasFocus) {
