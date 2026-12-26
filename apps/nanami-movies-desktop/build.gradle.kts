@@ -15,9 +15,9 @@ val appVersionName = providers.environmentVariable("NANAMI_MOVIES_DESKTOP_VERSIO
     .get()
 
 val appVersionCode = providers.environmentVariable("NANAMI_MOVIES_DESKTOP_VERSION_CODE")
-    .orElse((unifiedReleaseNumber * 1000 + 999).toString())
+    .orElse((unifiedReleaseNumber * 1000).toString())
     .get()
-    .toLongOrNull() ?: (unifiedReleaseNumber * 1000L + 999L)
+    .toLongOrNull() ?: (unifiedReleaseNumber * 1000L)
 
 val simklClientId = providers.gradleProperty("SIMKL_MOVIES_CLIENT_ID")
     .orElse(providers.environmentVariable("SIMKL_MOVIES_CLIENT_ID"))

@@ -200,7 +200,13 @@ internal object MoviesRemoteNoticeManager {
             val major = nums.getOrElse(0) { 0L }
             val minor = nums.getOrElse(1) { 0L }
             val patch = nums.getOrElse(2) { 0L }
-            val stableFlag = if (pre.isEmpty()) 1L else 0L
+            // Unified numeric releases ("25" < "25-rotator.01" < "26") vs legacy dotted semver ("1.0.2-rotator.1" < "1.0.2").
+            val isUnifiedNumeric = !core.contains('.')
+            val stableFlag = if (isUnifiedNumeric) {
+                if (pre.isEmpty()) 0L else 1L
+            } else {
+                if (pre.isEmpty()) 1L else 0L
+            }
             val preNum = pre.split('.', '-', '_').lastOrNull()?.toLongOrNull() ?: 0L
             return listOf(major, minor, patch, stableFlag, preNum)
         }

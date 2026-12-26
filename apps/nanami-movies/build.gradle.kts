@@ -33,7 +33,7 @@ android {
     }.getOrNull() ?: 20
     defaultConfig {
         applicationId = "io.maru.nanamimovies"
-        versionCode = providers.environmentVariable("NANAMI_MOVIES_VERSION_CODE").orNull?.toIntOrNull() ?: (unifiedReleaseNumber * 1000 + 999)
+        versionCode = providers.environmentVariable("NANAMI_MOVIES_VERSION_CODE").orNull?.toIntOrNull() ?: (unifiedReleaseNumber * 1000)
         versionName = providers.environmentVariable("NANAMI_MOVIES_VERSION_NAME").getOrElse(unifiedReleaseNumber.toString())
         val simklId = providers.gradleProperty("SIMKL_MOVIES_CLIENT_ID")
             .orElse(providers.environmentVariable("SIMKL_MOVIES_CLIENT_ID"))

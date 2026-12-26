@@ -114,9 +114,10 @@ class MoviesDesktopCoreTest {
 
     @Test
     fun moviesDesktopUpdaterPreventsRotatorDowngrades() {
-        assertTrue(MoviesDesktopUpdater.isNewerRelease("21-rotator.06", 21006L, "21-rotator.05", 21005L))
-        assertFalse(MoviesDesktopUpdater.isNewerRelease("21-rotator.05", 21005L, "21-rotator.05", 21005L))
-        assertFalse(MoviesDesktopUpdater.isNewerRelease("21-rotator.04", 21004L, "21-rotator.05", 21005L))
-        assertTrue(MoviesDesktopUpdater.isNewerRelease("21", 21999L, "21-rotator.05", 21005L))
+        assertTrue(MoviesDesktopUpdater.isNewerRelease("25-rotator.06", 25006L, "25-rotator.05", 25005L))
+        assertFalse(MoviesDesktopUpdater.isNewerRelease("25-rotator.05", 25005L, "25-rotator.05", 25005L))
+        assertFalse(MoviesDesktopUpdater.isNewerRelease("25-rotator.04", 25004L, "25-rotator.05", 25005L))
+        assertTrue(MoviesDesktopUpdater.isNewerRelease("25-rotator.01", 25001L, "25", 25000L))
+        assertTrue(MoviesDesktopUpdater.isNewerRelease("26", 26000L, "25-rotator.05", 25005L))
     }
 }

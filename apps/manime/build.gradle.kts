@@ -14,7 +14,7 @@ android {
 
     defaultConfig {
         applicationId = "io.maru.nanamianime"
-        versionCode = System.getenv("NANAMI_ANIME_VERSION_CODE")?.toIntOrNull() ?: (unifiedReleaseNumber * 1000 + 999)
+        versionCode = System.getenv("NANAMI_ANIME_VERSION_CODE")?.toIntOrNull() ?: (unifiedReleaseNumber * 1000)
         versionName = System.getenv("NANAMI_ANIME_VERSION_NAME") ?: unifiedReleaseNumber.toString()
     }
 

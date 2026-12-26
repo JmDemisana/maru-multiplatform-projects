@@ -40,7 +40,7 @@ jobs:
             $ver = "$relNum"
             $display = "Release $relNum"
             $exeBase = "NanamiAnime-r$relNum-x64-setup.exe"
-            $verCode = ($relNum * 1000) + 999
+            $verCode = $relNum * 1000
           } elseif ($tag -match '^nanami-anime-desktop-v([0-9]+\.[0-9]+\.[0-9]+)$') {
             $ver = $Matches[1]
             $display = $ver

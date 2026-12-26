@@ -39,14 +39,14 @@ internal fun formatNanamiVersionLabel(rawVersion: String): String {
  * and always re-readable from Settings -> About -> What's New.
  */
 internal object NanamiReleaseNotes {
-    const val HEADLINE = "Release 23: Animated TV Theater Mode, smart remote focus navigation, and Desktop subtitle fill"
+    const val HEADLINE = "Release 25: Persistent AniList cache, zero-AniList dub detection, and playback reliability overhaul"
 
     val HIGHLIGHTS: List<String> = listOf(
-        "New animated Theater Mode: automatically active on Android TV, or press any arrow/remote/gamepad key twice on Desktop and Tablets to switch into a flat 10-foot UI with top navigation tabs (click with a mouse anytime to exit).",
-        "Smart remote cursor everywhere: high-contrast flat focus frames that adapt to card size, poster-only artwork frames, column-locked vertical grid scrolling, remembered row/column focus, and smooth slider navigation.",
-        "Theater Mode fullscreen player: opens directly into fullscreen with a slide-over Episodes drawer, clean Back/Esc exit, no distracting miniplayer, and no phone dock overlap.",
-        "Complete Social and Account remote overhaul: predictable top-to-bottom navigation across headers, filters, posts, markdown media, and settings with zero focus traps.",
-        "Desktop libmpv subtitle fill fix: enforces crisp translucent black fill behind styled ASS/SSA and embedded subtitles whenever Black fill behind subtitles is turned on, plus cleaner TV UI without download clutter."
+        "Drastically fewer AniList rate limits: added a persistent disk cache across Android and Desktop (12h details, 20m catalogs, 7d offline/rate-limit fallback) and bundled detail page queries into 1 to 2 requests instead of 6+.",
+        "Instant zero-AniList dub detection: dub badges and availability checks now seed from AniSchedule and lightweight episode metadata without hammering AniList prequel lookups, plus fixed portrait and widescreen retry buttons.",
+        "Android playback and audio fixes: explicit IPv4 loopback torrent streaming, cleaner background foreground service reuse, automatic dual-audio MKV dub selection without skipping external subtitles, and Android 12+ download pause safety.",
+        "Desktop libmpv and download hardening: safer resize rendering without closed-bitmap glitches, automatic backup source switching without stale-error cascades, capped concurrent downloads with Windows file-lock fixes, and durable 80% watch sync.",
+        "Unified Release N / Rotator N-MM versioning across all Nanami apps so Release updates and optional Rotator testing builds stay cleanly separated."
     )
 }
 

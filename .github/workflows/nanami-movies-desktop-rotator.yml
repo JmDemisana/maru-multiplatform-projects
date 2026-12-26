@@ -53,8 +53,8 @@ jobs:
       - name: Resolve Desktop Rotator version
         shell: pwsh
         run: |
-          $curRel = if (Test-Path "NANAMI_RELEASE") { [int](Get-Content "NANAMI_RELEASE" -Raw).Trim() } else { 20 }
-          $nextRel = $curRel + 1
+          $curRel = if (Test-Path "NANAMI_RELEASE") { [int](Get-Content "NANAMI_RELEASE" -Raw).Trim() } else { 25 }
+          $nextRel = $curRel
           $seq = 1
           try {
             $prevJson = Invoke-RestMethod -Uri "https://github.com/$env:GITHUB_REPOSITORY/releases/download/nanami-movies-desktop-rotator/update.json" -TimeoutSec 10

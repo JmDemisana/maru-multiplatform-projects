@@ -39,14 +39,14 @@ internal fun formatMoviesVersionLabel(rawVersion: String): String {
  * and always re-readable from Account -> About -> What's New.
  */
 internal object MoviesReleaseNotes {
-    const val HEADLINE = "Release 23: Animated TV Theater Mode, smart remote focus navigation, and Desktop subtitle fill"
+    const val HEADLINE = "Release 25: Persistent catalog cache, Desktop playback & fallback hardening, and cleaner offline downloads"
 
     val HIGHLIGHTS: List<String> = listOf(
-        "New animated Theater Mode: automatically active on Android TV, or press any arrow/remote/gamepad key twice on Desktop and Tablets to switch into a flat 10-foot UI with top navigation tabs (click with a mouse anytime to exit).",
-        "Smart remote cursor everywhere: high-contrast flat focus frames that adapt to card size, poster-only artwork frames, column-locked vertical grid scrolling, remembered row/column focus, and smooth slider navigation.",
-        "Theater Mode fullscreen player: opens directly into fullscreen with a slide-over Episodes drawer, clean Back/Esc exit, no distracting miniplayer, and no phone dock overlap.",
-        "Cleaner Account & Settings remote navigation: permanently mounted scrollable settings, clean account switching/removal controls, and deterministic top-tab Down entry.",
-        "Desktop libmpv subtitle fill fix: enforces crisp translucent black fill behind styled ASS/SSA and embedded subtitles whenever Black fill behind subtitles is turned on, plus cleaner TV UI without download clutter.",
+        "Faster catalog browsing with persistent disk caching: shared Cinemeta metadata (20m fresh / 7d stale fallback) and 14-day animation lookups survive restarts and rate limits cleanly on Android and Desktop.",
+        "Desktop playback and auto-fallback fixes: hardened shared libmpv rendering during window and fullscreen resizes, clean mpv reset before switching to backup sources, Set-to-Set Next/Previous stepping, and multi-episode SIMKL completion.",
+        "More reliable offline downloads and playback services: candidate-isolated HTTP downloads, Windows torrent file-lock move fix, offline subtitle backfill, 2-in-1 coverage tracking, and Android live playback service reuse with cross-protocol redirects.",
+        "Desktop quality-of-life upgrades: async Windows media-key hook dispatch, focused-window gamepad guard, preserved tab state, live mature-content close protection, and direct SHA-256 verified updates.",
+        "Unified Release N / Rotator N-MM versioning across all Nanami apps so Release updates and optional Rotator testing builds stay cleanly separated."
     )
 }
 

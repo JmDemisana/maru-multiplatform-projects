@@ -61,11 +61,11 @@ class DesktopCoreTest {
     fun remoteNoticeAndSemverWorkIdenticallyToAndroid() {
         assertTrue(DesktopUpdater.compareSemver("2.3.1", "2.3.0") > 0)
         assertTrue(DesktopUpdater.compareSemver("2.3.0", "2.3.0-rotator.9") > 0)
-        assertTrue(DesktopUpdater.compareSemver("20", "2.2.3") > 0)
-        assertTrue(DesktopUpdater.compareSemver("21-rotator.01", "20") > 0)
-        assertTrue(DesktopUpdater.compareSemver("21-rotator.02", "21-rotator.01") > 0)
-        assertTrue(DesktopUpdater.compareSemver("21", "21-rotator.02") > 0)
-        assertTrue(DesktopUpdater.compareSemver("22", "20") > 0)
+        assertTrue(DesktopUpdater.compareSemver("25", "2.2.3") > 0)
+        assertTrue(DesktopUpdater.compareSemver("25-rotator.01", "25") > 0)
+        assertTrue(DesktopUpdater.compareSemver("25-rotator.02", "25-rotator.01") > 0)
+        assertTrue(DesktopUpdater.compareSemver("26", "25-rotator.02") > 0)
+        assertTrue(DesktopUpdater.compareSemver("26", "25") > 0)
         assertEquals("Release 20", formatNanamiVersionLabel("20"))
         assertEquals("Rotator 21-01", formatNanamiVersionLabel("21-rotator.01"))
         assertEquals("Rotator 21-12", formatNanamiVersionLabel("21-rotator.12"))
@@ -157,10 +157,11 @@ class DesktopCoreTest {
 
     @Test
     fun updaterVersionCodeGuardAndBracketedUriParsingWork() {
-        assertTrue(DesktopUpdater.isNewerRelease("21-rotator.05", 21005L, "21-rotator.04", 21004L))
-        assertFalse(DesktopUpdater.isNewerRelease("21-rotator.04", 21004L, "21-rotator.04", 21004L))
-        assertFalse(DesktopUpdater.isNewerRelease("21-rotator.03", 21003L, "21-rotator.04", 21004L))
-        assertTrue(DesktopUpdater.isNewerRelease("21", 21999L, "21-rotator.04", 21004L))
+        assertTrue(DesktopUpdater.isNewerRelease("25-rotator.05", 25005L, "25-rotator.04", 25004L))
+        assertFalse(DesktopUpdater.isNewerRelease("25-rotator.04", 25004L, "25-rotator.04", 25004L))
+        assertFalse(DesktopUpdater.isNewerRelease("25-rotator.03", 25003L, "25-rotator.04", 25004L))
+        assertTrue(DesktopUpdater.isNewerRelease("25-rotator.01", 25001L, "25", 25000L))
+        assertTrue(DesktopUpdater.isNewerRelease("26", 26000L, "25-rotator.04", 25004L))
 
         val parsed = android.net.Uri.parse("https://cdn.example.com/anime/[SubsPlease] Sailor Moon - 01.mkv?token=abc")
         assertEquals("https", parsed.scheme)

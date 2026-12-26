@@ -48,7 +48,7 @@ jobs:
             VERSION_NAME="$REL_NUM"
             DISPLAY_LABEL="Release $REL_NUM"
             ASSET_BASE="nanami-movies-r$REL_NUM"
-            VERSION_CODE=$((10#$REL_NUM * 1000 + 999))
+            VERSION_CODE=$((10#$REL_NUM * 1000))
           elif [[ "$TAG" =~ ^nanami-movies-v([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})$ ]]; then
             VERSION_NAME="${BASH_REMATCH[1]}"
             DISPLAY_LABEL="$VERSION_NAME"
