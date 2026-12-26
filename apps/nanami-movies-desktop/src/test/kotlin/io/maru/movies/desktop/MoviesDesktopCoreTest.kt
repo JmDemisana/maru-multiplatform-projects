@@ -47,11 +47,11 @@ class MoviesDesktopCoreTest {
         assertTrue(MoviesDesktopUpdater.compareSemver("1.2.0", "1.1.0") > 0)
         assertTrue(MoviesDesktopUpdater.compareSemver("1.1.0", "1.1.0-rotator.4") > 0)
         assertTrue(MoviesDesktopUpdater.compareSemver("1.1.0-rotator.5", "1.1.0-rotator.4") > 0)
-        assertTrue(MoviesDesktopUpdater.compareSemver("20", "1.1.0") > 0)
-        assertTrue(MoviesDesktopUpdater.compareSemver("21-rotator.01", "20") > 0)
-        assertTrue(MoviesDesktopUpdater.compareSemver("21", "21-rotator.01") > 0)
-        assertEquals("Release 20", formatMoviesVersionLabel("20"))
-        assertEquals("Rotator 21-01", formatMoviesVersionLabel("21-rotator.01"))
+        assertTrue(MoviesDesktopUpdater.compareSemver("25", "1.1.0") > 0)
+        assertTrue(MoviesDesktopUpdater.compareSemver("25-rotator.01", "25") > 0)
+        assertTrue(MoviesDesktopUpdater.compareSemver("26", "25-rotator.01") > 0)
+        assertEquals("Release 25", formatMoviesVersionLabel("25"))
+        assertEquals("Rotator 25-01", formatMoviesVersionLabel("25-rotator.01"))
 
         val payload = """
             {
