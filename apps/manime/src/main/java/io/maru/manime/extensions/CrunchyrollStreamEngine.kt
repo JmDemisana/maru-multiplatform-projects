@@ -347,15 +347,11 @@ object CrunchyrollStreamEngine {
         }
 
         // Resolve combined / split season context across AniList prequels & Kitsu.
-        // Skip AniList prequel walks completely during lightweight background dub checks, or when
-        // ani.zip already confirmed Season 1 with a Kitsu ID and no explicit later season in title.
+        // Skip AniList prequel walks during lightweight background dub checks; full playback hits
+        // AniListClient's pre-seeded seasonContextCache (0 extra calls for Season 1 from Detail!).
         val titleExplicitSeason = extractExplicitSeasonFromTitle(*prioritizedTitles.toTypedArray())
-        val aniZipConfirmedSeason1 = !kitsuId.isNullOrBlank() &&
-            titleExplicitSeason == null &&
-            rawEpisodesList.any { it.hasExplicitSeason && it.seasonNumber == 1 } &&
-            rawEpisodesList.none { it.hasExplicitSeason && it.seasonNumber > 1 }
         val resolvedSeasonContext = !skipAniListSeasonContext
-        val seasonCtx = if (!skipAniListSeasonContext && !aniZipConfirmedSeason1 && !isAdult && anilistId > 0) {
+        val seasonCtx = if (!skipAniListSeasonContext && !isAdult && anilistId > 0) {
             AniListClient.getSeasonContext(anilistId)
         } else {
             AniListSeasonContext(

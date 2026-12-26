@@ -242,6 +242,7 @@ internal class MoviesDesktopPlaybackController(
         val cur = _session.value ?: return false
         if (cur.isOfflineFile) return false
         val next = cur.streams.firstOrNull { sourceKey(it) !in attemptedSourceKeys } ?: return false
+        attemptedSourceKeys.add(sourceKey(next))
         val resumeSec = mpvState.value.positionSec.takeIf { it > 1.0 } ?: 0.0
         DesktopToastBus.emit("Source failed, switching to backup source...")
         scope.launch { playSource(next, startSec = resumeSec) }
@@ -251,6 +252,8 @@ internal class MoviesDesktopPlaybackController(
     private suspend fun playSource(source: StremioStreamResult, startSec: Double) {
         streamForwardJob?.cancel()
         MoviesDownloadVault.stopLiveStream()
+        mpv.stopMedia()
+        lastHandledMpvErrorKey = null
         slowBufferStartMs = System.currentTimeMillis()
         attemptedSourceKeys.add(sourceKey(source))
 

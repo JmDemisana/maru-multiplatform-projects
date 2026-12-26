@@ -24,6 +24,7 @@ import org.jetbrains.skia.ImageInfo
 import org.json.JSONArray
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
@@ -195,6 +196,7 @@ class LibMpvPlayer {
     private val mediaGeneration = AtomicLong(0L)
     private val dispatchedGeneration = AtomicLong(0L)
     private val activeEventGeneration = AtomicLong(0L)
+    private val pendingStartGenerations = ConcurrentLinkedQueue<Long>()
 
     @Volatile private var hasActiveMedia = false
     @Volatile private var fileLoaded = false
@@ -340,7 +342,14 @@ class LibMpvPlayer {
             a.mpv_set_property_string(h, "start", if (startSec > 1.0) String.format(Locale.US, "%.2f", startSec) else "none")
             a.mpv_set_property_string(h, "pause", "no")
             dispatchedGeneration.set(gen)
-            runCmd(a, h, "loadfile", url, "replace")
+            pendingStartGenerations.offer(gen)
+            val rc = runCmd(a, h, "loadfile", url, "replace")
+            if (rc < 0) {
+                pendingStartGenerations.remove(gen)
+                if (mediaGeneration.get() == gen && hasActiveMedia) {
+                    lastError = "Video playback failed to start (mpv error $rc)."
+                }
+            }
         }
     }
 
@@ -589,7 +598,6 @@ class LibMpvPlayer {
             val strideMem = Memory(Native.SIZE_T_SIZE.toLong())
             var byteBuffers = arrayOf(ByteArray(0), ByteArray(0), ByteArray(0))
             var skiaBitmaps: Array<Bitmap>? = null
-            var retiredBitmaps: Array<Bitmap>? = null
             var imageInfo: ImageInfo? = null
             var bufferIndex = 0
 
@@ -630,8 +638,8 @@ class LibMpvPlayer {
                             byteBuffers = arrayOf(ByteArray(byteCount), ByteArray(byteCount), ByteArray(byteCount))
                             val info = ImageInfo(curW, curH, ColorType.BGRA_8888, ColorAlphaType.OPAQUE)
                             imageInfo = info
-                            retiredBitmaps?.forEach { bmp -> runCatching { bmp.close() } }
-                            retiredBitmaps = skiaBitmaps
+                            // Never manually close previous Bitmaps here: Compose's Skiko render thread may still
+                            // be drawing an ImageBitmap referencing them; Skiko's Managed cleaner frees them safely on GC.
                             skiaBitmaps = arrayOf(
                                 Bitmap().apply { allocPixels(info) },
                                 Bitmap().apply { allocPixels(info) },
@@ -666,8 +674,6 @@ class LibMpvPlayer {
                 }
             } finally {
                 _frame.value = null
-                retiredBitmaps?.forEach { bmp -> runCatching { bmp.close() } }
-                skiaBitmaps?.forEach { bmp -> runCatching { bmp.close() } }
             }
         }, "NanamiMpvRender").apply {
             isDaemon = true
@@ -686,12 +692,17 @@ class LibMpvPlayer {
                         when (ev.event_id) {
                             LibMpvApi.MPV_EVENT_SHUTDOWN -> break
                             LibMpvApi.MPV_EVENT_START_FILE -> {
-                                activeEventGeneration.set(dispatchedGeneration.get())
-                                fileLoaded = false
-                                lastError = null
+                                val nextGen = pendingStartGenerations.poll() ?: dispatchedGeneration.get()
+                                activeEventGeneration.set(nextGen)
+                                if (nextGen == mediaGeneration.get()) {
+                                    fileLoaded = false
+                                    lastError = null
+                                }
                             }
                             LibMpvApi.MPV_EVENT_FILE_LOADED -> {
-                                if (activeEventGeneration.get() == mediaGeneration.get() && hasActiveMedia) {
+                                val activeGen = activeEventGeneration.get()
+                                val curGen = mediaGeneration.get()
+                                if (hasActiveMedia && (activeGen == curGen || (activeGen == 0L && dispatchedGeneration.get() == curGen))) {
                                     fileLoaded = true
                                     val sub = pendingSub
                                     if (sub != null) {
@@ -701,7 +712,9 @@ class LibMpvPlayer {
                                 }
                             }
                             LibMpvApi.MPV_EVENT_END_FILE -> {
-                                if (activeEventGeneration.get() == mediaGeneration.get() && hasActiveMedia && ev.data != null) {
+                                val activeGen = activeEventGeneration.get()
+                                val curGen = mediaGeneration.get()
+                                if (hasActiveMedia && (activeGen == curGen || (activeGen == 0L && dispatchedGeneration.get() == curGen)) && ev.data != null) {
                                     val end = MpvEventEndFile(ev.data!!)
                                     if (end.reason == LibMpvApi.MPV_END_FILE_REASON_ERROR) {
                                         lastError = when (end.error) {
@@ -730,6 +743,7 @@ class LibMpvPlayer {
     }
 
     private fun publishSnapshot(loadedApi: LibMpvApi, handle: Pointer) {
+        val snapGen = mediaGeneration.get()
         if (!hasActiveMedia) return
         val duration = getPropString(loadedApi, handle, "duration")?.toDoubleOrNull() ?: 0.0
         val position = getPropString(loadedApi, handle, "time-pos")?.toDoubleOrNull() ?: 0.0
@@ -745,6 +759,8 @@ class LibMpvPlayer {
         val vidH = getPropString(loadedApi, handle, "video-params/h")?.toIntOrNull() ?: 0
         val cacheSpeed = getPropString(loadedApi, handle, "cache-speed")?.toDoubleOrNull()?.toLong() ?: 0L
         val tracks = parseTrackList(getPropString(loadedApi, handle, "track-list"))
+
+        if (!hasActiveMedia || mediaGeneration.get() != snapGen) return
 
         val isLoaded = fileLoaded || duration > 0.5 || vidW > 0
         val isBuffering = lastError == null && (!isLoaded || pausedForCache || (!paused && coreIdle && !eof))

@@ -327,6 +327,7 @@ class DesktopPlaybackController(
         val cur = _session.value ?: return false
         if (cur.isOfflineFile) return false
         val next = cur.streams.firstOrNull { streamKey(it) !in attemptedStreamKeys } ?: return false
+        attemptedStreamKeys.add(streamKey(next))
         val resumeSec = mpvState.value.positionSec.takeIf { it > 1.0 } ?: 0.0
         val isAdult = isExplicitAdultAnime(cur.playback.media.isAdult, cur.playback.media.genres)
         DesktopToastBus.emit("Source failed, switching to backup source...")
@@ -339,6 +340,8 @@ class DesktopPlaybackController(
     private suspend fun playStreamLink(stream: StreamLink, startSec: Double, isAdult: Boolean) {
         streamForwardJob?.cancel()
         TorrentStreamService.stopStream()
+        mpv.stopMedia()
+        lastHandledMpvErrorKey = null
         slowBufferStartMs = System.currentTimeMillis()
         attemptedStreamKeys.add(streamKey(stream))
 

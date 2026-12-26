@@ -8,6 +8,9 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.RandomAccessFile
+import java.net.Inet4Address
+import java.net.ServerSocket
+import java.net.Socket
 
 class StreamSafetyTest {
     @Test fun batchEpisodeNamesHandleExactNumbersAndVersionSuffixes() {
@@ -129,5 +132,20 @@ class StreamSafetyTest {
             awaitVerifiedRange(100, 1, { true }, { throw CancellationException("Stopped") })
             fail("Expected cancellation")
         } catch (_: CancellationException) {}
+    }
+
+    @Test fun localStreamServerBindsIpv4LoopbackAndAcceptsIpv4Connections() {
+        val bindAddr = localStreamLoopbackAddress()
+        assertTrue("Loopback bind address must be IPv4", bindAddr is Inet4Address)
+        assertEquals("127.0.0.1", bindAddr.hostAddress)
+        ServerSocket(0, 16, bindAddr).use { server ->
+            server.soTimeout = 2_000
+            Socket("127.0.0.1", server.localPort).use { client ->
+                server.accept().use { accepted ->
+                    assertTrue(accepted.inetAddress.isLoopbackAddress)
+                    assertTrue(client.isConnected)
+                }
+            }
+        }
     }
 }

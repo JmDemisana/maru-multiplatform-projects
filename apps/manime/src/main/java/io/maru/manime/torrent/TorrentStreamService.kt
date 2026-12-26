@@ -2040,7 +2040,9 @@ class TorrentStreamService : Service() {
     private fun localHttpServerPort(): Int = synchronized(socketLock) {
         serverSocket?.let { if (!it.isClosed) return@synchronized it.localPort }
         check(serviceScope.isActive) { "Playback service is stopping" }
-        val server = ServerSocket(0, 16, InetAddress.getLoopbackAddress())
+        // MUST bind explicitly to IPv4 127.0.0.1! On Android, InetAddress.getLoopbackAddress() returns IPv6 ::1,
+        // which causes ECONNREFUSED whenever ExoPlayer connects to http://127.0.0.1:$port/...
+        val server = ServerSocket(0, 16, localStreamLoopbackAddress())
         serverSocket = server
         serviceScope.launch {
             try {
@@ -2287,3 +2289,6 @@ class TorrentStreamService : Service() {
         nm.notify(NOTIFICATION_ID, buildNotification(text, progressPercent))
     }
 }
+
+internal fun localStreamLoopbackAddress(): InetAddress =
+    InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))

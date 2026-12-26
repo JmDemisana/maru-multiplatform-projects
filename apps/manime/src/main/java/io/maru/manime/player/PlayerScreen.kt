@@ -1112,24 +1112,25 @@ private fun EpisodePlayerScreen(
             if (findAudioTrack(tracks, "DUB") != null) detectedDualOrDubInStreams = true
 
             // First ensure Dual-Audio MKVs honor the chosen SUB/DUB mode BEFORE syncing activeAudioMode from container defaults!
+            var switchedAudio = false
             if (autoAppliedAudioAttempt != playbackAttempt && tracks.groups.any { it.type == C.TRACK_TYPE_AUDIO }) {
                 val desiredAudio = selectedStream?.audioType?.takeIf { it == "SUB" || it == "DUB" } ?: activeAudioMode
                 autoAppliedAudioAttempt = playbackAttempt
-                if (applyPreferredAudioTrack(exoPlayer, desiredAudio)) {
-                    return
-                }
+                switchedAudio = applyPreferredAudioTrack(exoPlayer, desiredAudio)
             }
 
             // Keep SUB/DUB badge accurate when user manually selects an audio track inside a dual-audio MKV
-            for (group in tracks.groups) {
-                if (group.type != C.TRACK_TYPE_AUDIO) continue
-                for (i in 0 until group.length) {
-                    if (group.isTrackSelected(i)) {
-                        val lang = group.getTrackFormat(i).language.orEmpty().lowercase().substringBefore('-').substringBefore('_')
-                        if (lang in setOf("en", "eng", "english") && !isTemporarySubFallback) {
-                            activeAudioMode = "DUB"
-                        } else if (lang in setOf("ja", "jpn", "japanese") && !isTemporarySubFallback) {
-                            activeAudioMode = "SUB"
+            if (!switchedAudio) {
+                for (group in tracks.groups) {
+                    if (group.type != C.TRACK_TYPE_AUDIO) continue
+                    for (i in 0 until group.length) {
+                        if (group.isTrackSelected(i)) {
+                            val lang = group.getTrackFormat(i).language.orEmpty().lowercase().substringBefore('-').substringBefore('_')
+                            if (lang in setOf("en", "eng", "english") && !isTemporarySubFallback) {
+                                activeAudioMode = "DUB"
+                            } else if (lang in setOf("ja", "jpn", "japanese") && !isTemporarySubFallback) {
+                                activeAudioMode = "SUB"
+                            }
                         }
                     }
                 }
@@ -3508,7 +3509,13 @@ private fun applySubtitleAppearance(
 
 @OptIn(UnstableApi::class)
 private fun applyPreferredAudioTrack(exoPlayer: ExoPlayer, preferredAudioMode: String): Boolean {
-    val override = findAudioTrack(exoPlayer.currentTracks, preferredAudioMode) ?: return false
+    val tracks = exoPlayer.currentTracks
+    val override = findAudioTrack(tracks, preferredAudioMode) ?: return false
+    val alreadySelected = tracks.groups.any { group ->
+        group.mediaTrackGroup == override.mediaTrackGroup &&
+            override.trackIndices.any { idx -> idx in 0 until group.length && group.isTrackSelected(idx) }
+    }
+    if (alreadySelected) return false
     exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
         .setOverrideForType(override)
         .build()
