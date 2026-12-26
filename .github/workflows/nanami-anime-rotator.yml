@@ -67,7 +67,7 @@ jobs:
           SEQ_PAD=$(printf '%02d' "$SEQ")
           VERSION_NAME="${NEXT_REL}-rotator.${SEQ_PAD}"
           ROTATOR_LABEL="Rotator ${NEXT_REL}-${SEQ_PAD}"
-          VERSION_CODE=$((NEXT_REL * 1000 + SEQ))
+          VERSION_CODE=$((NEXT_REL * 1000))
           echo "NANAMI_ANIME_VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
           echo "NANAMI_ANIME_VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
           echo "ROTATOR_LABEL=$ROTATOR_LABEL" >> "$GITHUB_ENV"

@@ -157,11 +157,13 @@ class DesktopCoreTest {
 
     @Test
     fun updaterVersionCodeGuardAndBracketedUriParsingWork() {
-        assertTrue(DesktopUpdater.isNewerRelease("25-rotator.05", 25005L, "25-rotator.04", 25004L))
-        assertFalse(DesktopUpdater.isNewerRelease("25-rotator.04", 25004L, "25-rotator.04", 25004L))
-        assertFalse(DesktopUpdater.isNewerRelease("25-rotator.03", 25003L, "25-rotator.04", 25004L))
-        assertTrue(DesktopUpdater.isNewerRelease("25-rotator.01", 25001L, "25", 25000L))
-        assertTrue(DesktopUpdater.isNewerRelease("26", 26000L, "25-rotator.04", 25004L))
+        assertTrue(DesktopUpdater.isNewerRelease("25-rotator.05", 25000L, "25-rotator.04", 25000L, targetRotatorChannel = true))
+        assertFalse(DesktopUpdater.isNewerRelease("25-rotator.04", 25000L, "25-rotator.04", 25000L, targetRotatorChannel = true))
+        assertFalse(DesktopUpdater.isNewerRelease("25-rotator.03", 25000L, "25-rotator.04", 25000L, targetRotatorChannel = true))
+        assertTrue(DesktopUpdater.isNewerRelease("25-rotator.01", 25000L, "25", 25000L, targetRotatorChannel = true))
+        assertTrue(DesktopUpdater.isNewerRelease("25", 25000L, "25-rotator.04", 25000L, targetRotatorChannel = false))
+        assertFalse(DesktopUpdater.isNewerRelease("25", 25000L, "25", 25000L, targetRotatorChannel = false))
+        assertTrue(DesktopUpdater.isNewerRelease("26", 26000L, "25-rotator.04", 25000L, targetRotatorChannel = false))
 
         val parsed = android.net.Uri.parse("https://cdn.example.com/anime/[SubsPlease] Sailor Moon - 01.mkv?token=abc")
         assertEquals("https", parsed.scheme)

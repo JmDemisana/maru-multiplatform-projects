@@ -30,6 +30,7 @@ import io.maru.manime.CrunchyTeal
 import io.maru.manime.MaruTextMuted
 import io.maru.manime.NanamiRelease
 import io.maru.manime.NanamiUpdater
+import io.maru.manime.RemoteNoticeManager
 import io.maru.manime.formatNanamiVersionLabel
 import io.maru.manime.torrent.TorrentStreamService
 import io.maru.manime.tv.nanamiFocusHighlight
@@ -166,20 +167,24 @@ internal fun NanamiSupportActions() {
                         try {
                             val release = NanamiUpdater.checkStableUpdate()
                             val currentCode = NanamiUpdater.installedCode(context)
+                            val onRotator = NanamiUpdater.isRotatorChannel(context)
                             updateText = when {
                                 release == null -> "No release update has been published yet."
-                                release.code <= currentCode -> {
-                                    if (NanamiUpdater.isRotatorChannel(context)) {
-                                        "You're on ${formatNanamiVersionLabel(NanamiUpdater.installedVersionName(context))} (ahead of ${formatNanamiVersionLabel(release.version)})."
-                                    } else {
-                                        "Nanami Anime is up to date (${formatNanamiVersionLabel(release.version)})."
-                                    }
-                                }
-                                else -> {
-                                    availableAllowSameCode = false
+                                release.code > currentCode || (release.code == currentCode && onRotator) -> {
+                                    availableAllowSameCode = (release.code == currentCode)
                                     availableIsRotatorPrompt = false
                                     availableUpdate = release
-                                    "Nanami Anime ${formatNanamiVersionLabel(release.version)} is available."
+                                    if (release.code == currentCode && onRotator) {
+                                        "Stable ${formatNanamiVersionLabel(release.version)} is available."
+                                    } else {
+                                        "Nanami Anime ${formatNanamiVersionLabel(release.version)} is available."
+                                    }
+                                }
+                                release.code < currentCode && onRotator -> {
+                                    "You're on ${formatNanamiVersionLabel(NanamiUpdater.installedVersionName(context))} (ahead of ${formatNanamiVersionLabel(release.version)})."
+                                }
+                                else -> {
+                                    "Nanami Anime is up to date (${formatNanamiVersionLabel(release.version)})."
                                 }
                             }
                         } catch (e: CancellationException) {
@@ -214,18 +219,23 @@ internal fun NanamiSupportActions() {
                     try {
                         val release = NanamiUpdater.checkRotatorUpdate()
                         val currentCode = NanamiUpdater.installedCode(context)
+                        val currentVer = NanamiUpdater.installedVersionName(context)
+                        val onRotator = NanamiUpdater.isRotatorChannel(context)
                         when {
                             release == null -> {
                                 updateText = "No Rotator build has been published yet."
                             }
-                            release.code == currentCode -> {
-                                updateText = "Already on latest ${formatNanamiVersionLabel(release.version)}."
-                            }
                             release.code < currentCode -> {
                                 updateText = "Installed build (#$currentCode) is already newer than latest ${formatNanamiVersionLabel(release.version)} (#${release.code})."
                             }
+                            release.code == currentCode && onRotator && release.version.equals(currentVer, ignoreCase = true) -> {
+                                updateText = "Already on latest ${formatNanamiVersionLabel(release.version)}."
+                            }
+                            release.code == currentCode && onRotator && RemoteNoticeManager.compareSemver(release.version, currentVer) <= 0 -> {
+                                updateText = "Installed build (${formatNanamiVersionLabel(currentVer)}) is already newer than latest ${formatNanamiVersionLabel(release.version)}."
+                            }
                             else -> {
-                                availableAllowSameCode = false
+                                availableAllowSameCode = (release.code == currentCode)
                                 availableIsRotatorPrompt = true
                                 availableUpdate = release
                                 updateText = "${formatNanamiVersionLabel(release.version)} is ready to install."

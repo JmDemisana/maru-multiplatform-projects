@@ -58,7 +58,13 @@ internal object MoviesUpdater {
     }
 
     suspend fun checkUpdate(context: Context): MoviesUpdate? =
-        if (isRotatorChannel(context)) checkRotatorUpdate() else checkStableUpdate()
+        if (isRotatorChannel(context)) {
+            checkStableUpdate()?.takeIf { it.code > MoviesDesktopBuildInfo.VERSION_CODE }
+                ?: checkRotatorUpdate()
+                ?: checkStableUpdate()
+        } else {
+            checkStableUpdate()
+        }
 
     suspend fun download(
         context: Context,

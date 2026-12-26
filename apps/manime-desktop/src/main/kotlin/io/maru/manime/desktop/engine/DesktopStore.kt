@@ -83,10 +83,25 @@ object DesktopUpdater {
         remoteVersion: String,
         remoteVersionCode: Long,
         currentVersion: String,
-        currentVersionCode: Long
+        currentVersionCode: Long,
+        targetRotatorChannel: Boolean = false
     ): Boolean {
+        val currentIsRotator = currentVersion.contains("-rotator.", ignoreCase = true)
         if (remoteVersionCode > 0L && currentVersionCode > 0L) {
-            return remoteVersionCode > currentVersionCode
+            if (remoteVersionCode != currentVersionCode) {
+                return remoteVersionCode > currentVersionCode
+            }
+            return if (targetRotatorChannel) {
+                !currentIsRotator || compareSemver(remoteVersion, currentVersion) > 0
+            } else {
+                // Stable channel: same-code rotator users can switch right back to Stable!
+                currentIsRotator
+            }
+        }
+        if (!targetRotatorChannel && currentIsRotator && remoteVersion.isNotBlank() &&
+            !remoteVersion.contains("-rotator.", ignoreCase = true)
+        ) {
+            return true
         }
         return remoteVersion.isNotBlank() && compareSemver(remoteVersion, currentVersion) > 0
     }
@@ -121,7 +136,8 @@ object DesktopUpdater {
             remoteVersion = remoteVersion,
             remoteVersionCode = remoteCode,
             currentVersion = currentVersion,
-            currentVersionCode = currentVersionCode
+            currentVersionCode = currentVersionCode,
+            targetRotatorChannel = rotatorChannel
         )
         DesktopReleaseCheck(
             available = newer && expectedSha != null,

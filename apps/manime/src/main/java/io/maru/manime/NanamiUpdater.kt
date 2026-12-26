@@ -71,9 +71,17 @@ internal object NanamiUpdater {
 
     suspend fun checkUpdate(context: Context): NanamiRelease? = withContext(Dispatchers.IO) {
         if (isRotatorChannel(context)) {
+            val currentCode = installedCode(context)
+            val currentVer = installedVersionName(context)
             val rotator = runCatching { readChannelMetadata(ROTATOR_TAG, ROTATOR_APK) }.getOrNull()
             val stable = runCatching { readChannelMetadata(LATEST_TAG, LATEST_APK) }.getOrNull()
-            listOfNotNull(rotator, stable).maxByOrNull { it.code }
+            when {
+                stable != null && stable.code > currentCode -> stable
+                rotator != null && (rotator.code > currentCode ||
+                    (rotator.code == currentCode && RemoteNoticeManager.compareSemver(rotator.version, currentVer) > 0)) -> rotator
+                stable != null && stable.code == currentCode -> stable
+                else -> listOfNotNull(rotator, stable).maxByOrNull { it.code }
+            }
         } else {
             checkStableUpdate()
         }
@@ -208,7 +216,8 @@ internal object NanamiUpdater {
                 check(size == release.bytes && hash == release.sha256) { "The update checksum doesn't match." }
             }
             verifyApk(context, temporary, release, allowSameCode = allowSameCode)
-            val verified = File(directory, "nanami-anime-${release.code}.apk")
+            val safeVer = release.version.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            val verified = File(directory, "nanami-anime-${release.code}-$safeVer.apk")
             check(temporary.renameTo(verified)) { "Couldn't save the verified update." }
             directory.listFiles()?.filter { it != verified && it.name.startsWith("nanami-anime-") }?.forEach { it.delete() }
             verified

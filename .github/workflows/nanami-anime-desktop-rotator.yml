@@ -62,7 +62,7 @@ jobs:
           $seqPad = "{0:D2}" -f $seq
           $rotatorVer = "$nextRel-rotator.$seqPad"
           $rotatorLabel = "Rotator $nextRel-$seqPad"
-          $verCode = ($nextRel * 1000) + $seq
+          $verCode = $nextRel * 1000
           "NANAMI_ANIME_DESKTOP_VERSION=$rotatorVer" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "NANAMI_ANIME_DESKTOP_VERSION_CODE=$verCode" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "ROTATOR_LABEL=$rotatorLabel" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8

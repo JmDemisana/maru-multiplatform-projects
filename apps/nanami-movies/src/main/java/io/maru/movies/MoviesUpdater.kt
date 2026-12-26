@@ -76,9 +76,17 @@ internal object MoviesUpdater {
 
     suspend fun checkUpdate(context: Context): MoviesUpdate? = withContext(Dispatchers.IO) {
         if (isRotatorChannel(context)) {
+            val currentCode = installedCode(context)
+            val currentVer = installedVersionName(context)
             val rotator = runCatching { readChannelMetadata(ROTATOR_TAG, ROTATOR_APK) }.getOrNull()
             val stable = runCatching { readChannelMetadata(LATEST_TAG, LATEST_APK) }.getOrNull()
-            listOfNotNull(rotator, stable).maxByOrNull { it.code }
+            when {
+                stable != null && stable.code > currentCode -> stable
+                rotator != null && (rotator.code > currentCode ||
+                    (rotator.code == currentCode && MoviesRemoteNoticeManager.compareSemver(rotator.name, currentVer) > 0)) -> rotator
+                stable != null && stable.code == currentCode -> stable
+                else -> listOfNotNull(rotator, stable).maxByOrNull { it.code }
+            }
         } else {
             checkStableUpdate()
         }
@@ -163,7 +171,8 @@ internal object MoviesUpdater {
                 check(size == update.bytes && checksum == update.sha256) { "The update checksum changed. Check again." }
             }
             verify(context, temporary, update, allowSameCode = allowSameCode)
-            val verified = File(directory, "nanami-movies-${update.code}.apk")
+            val safeVer = update.name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            val verified = File(directory, "nanami-movies-${update.code}-$safeVer.apk")
             check(temporary.renameTo(verified)) { "Couldn't stage the verified APK." }
             directory.listFiles()?.filter { it != verified && it.name.startsWith("nanami-movies-") }?.forEach { it.delete() }
             verified

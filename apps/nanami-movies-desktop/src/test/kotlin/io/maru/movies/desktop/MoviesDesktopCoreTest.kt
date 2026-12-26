@@ -114,10 +114,12 @@ class MoviesDesktopCoreTest {
 
     @Test
     fun moviesDesktopUpdaterPreventsRotatorDowngrades() {
-        assertTrue(MoviesDesktopUpdater.isNewerRelease("25-rotator.06", 25006L, "25-rotator.05", 25005L))
-        assertFalse(MoviesDesktopUpdater.isNewerRelease("25-rotator.05", 25005L, "25-rotator.05", 25005L))
-        assertFalse(MoviesDesktopUpdater.isNewerRelease("25-rotator.04", 25004L, "25-rotator.05", 25005L))
-        assertTrue(MoviesDesktopUpdater.isNewerRelease("25-rotator.01", 25001L, "25", 25000L))
-        assertTrue(MoviesDesktopUpdater.isNewerRelease("26", 26000L, "25-rotator.05", 25005L))
+        assertTrue(MoviesDesktopUpdater.isNewerRelease("25-rotator.06", 25000L, "25-rotator.05", 25000L, targetRotatorChannel = true))
+        assertFalse(MoviesDesktopUpdater.isNewerRelease("25-rotator.05", 25000L, "25-rotator.05", 25000L, targetRotatorChannel = true))
+        assertFalse(MoviesDesktopUpdater.isNewerRelease("25-rotator.04", 25000L, "25-rotator.05", 25000L, targetRotatorChannel = true))
+        assertTrue(MoviesDesktopUpdater.isNewerRelease("25-rotator.01", 25000L, "25", 25000L, targetRotatorChannel = true))
+        assertTrue(MoviesDesktopUpdater.isNewerRelease("25", 25000L, "25-rotator.05", 25000L, targetRotatorChannel = false))
+        assertFalse(MoviesDesktopUpdater.isNewerRelease("25", 25000L, "25", 25000L, targetRotatorChannel = false))
+        assertTrue(MoviesDesktopUpdater.isNewerRelease("26", 26000L, "25-rotator.05", 25000L, targetRotatorChannel = false))
     }
 }

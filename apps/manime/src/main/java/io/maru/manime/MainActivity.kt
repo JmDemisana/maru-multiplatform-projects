@@ -1760,11 +1760,14 @@ fun AppNavigation(
                     remoteUpdateStatus = "Checking latest release…"
                     try {
                         val release = NanamiUpdater.checkUpdate(context)
-                        if (release == null || release.code <= installedVersionCode) {
+                        val sameCodeUpgrade = release != null && release.code == installedVersionCode && (
+                            NanamiUpdater.isRotatorChannel(context) && !release.version.equals(installedVersionName, ignoreCase = true)
+                            )
+                        if (release == null || (release.code < installedVersionCode) || (release.code == installedVersionCode && !sameCodeUpgrade)) {
                             remoteUpdateStatus = "No newer APK published yet. You can check the Releases page."
                         } else {
                             remoteUpdateStatus = "Downloading ${formatNanamiVersionLabel(release.version)}…"
-                            val apk = NanamiUpdater.download(context, release)
+                            val apk = NanamiUpdater.download(context, release, allowSameCode = sameCodeUpgrade)
                             remoteUpdateStatus = "Opening installer…"
                             val opened = NanamiUpdater.openInstaller(context, apk)
                             if (!opened) {

@@ -66,7 +66,13 @@ internal object NanamiUpdater {
     }
 
     suspend fun checkUpdate(context: Context): NanamiRelease? =
-        if (isRotatorChannel(context)) checkRotatorUpdate() else checkStableUpdate()
+        if (isRotatorChannel(context)) {
+            checkStableUpdate()?.takeIf { it.code > DesktopBuildInfo.VERSION_CODE }
+                ?: checkRotatorUpdate()
+                ?: checkStableUpdate()
+        } else {
+            checkStableUpdate()
+        }
 
     suspend fun download(
         context: Context,

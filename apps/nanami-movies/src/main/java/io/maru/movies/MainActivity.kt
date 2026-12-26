@@ -1697,12 +1697,15 @@ private fun MoviesApp(
                     remoteUpdateStatus = "Checking latest release…"
                     try {
                         val release = MoviesUpdater.checkUpdate(activity)
-                        if (release == null || release.code <= installedVersionCode) {
+                        val sameCodeUpgrade = release != null && release.code == installedVersionCode && (
+                            MoviesUpdater.isRotatorChannel(activity) && !release.name.equals(installedVersionName, ignoreCase = true)
+                            )
+                        if (release == null || (release.code < installedVersionCode) || (release.code == installedVersionCode && !sameCodeUpgrade)) {
                             remoteUpdateStatus = "No newer APK published yet. You can check the Releases page."
                         } else {
                             val releaseLabel = formatMoviesVersionLabel(release.name)
                             remoteUpdateStatus = "Downloading $releaseLabel…"
-                            val apk = MoviesUpdater.download(activity, release)
+                            val apk = MoviesUpdater.download(activity, release, allowSameCode = sameCodeUpgrade)
                             remoteUpdateStatus = "Opening Android installer…"
                             if (!MoviesUpdater.install(activity, apk)) {
                                 remoteUpdateStatus = "Allow unknown app installs, then tap Update again."

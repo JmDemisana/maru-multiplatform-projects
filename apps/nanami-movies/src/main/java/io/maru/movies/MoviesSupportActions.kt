@@ -136,20 +136,24 @@ internal fun MoviesSupportActions(context: Context) {
                         try {
                             val next = MoviesUpdater.checkStableUpdate()
                             val currentCode = MoviesUpdater.installedCode(context)
+                            val onRotator = MoviesUpdater.isRotatorChannel(context)
                             when {
                                 next == null -> updateStatus = "No release update has been published yet."
-                                next.code <= currentCode -> {
-                                    updateStatus = if (MoviesUpdater.isRotatorChannel(context)) {
-                                        "You're on ${formatMoviesVersionLabel(MoviesUpdater.installedVersionName(context))} (ahead of ${formatMoviesVersionLabel(next.name)})."
-                                    } else {
-                                        "You're on the latest version (${formatMoviesVersionLabel(next.name)})."
-                                    }
-                                }
-                                else -> {
-                                    availableAllowSameCode = false
+                                next.code > currentCode || (next.code == currentCode && onRotator) -> {
+                                    availableAllowSameCode = (next.code == currentCode)
                                     availableIsRotatorPrompt = false
                                     availableUpdate = next
-                                    updateStatus = "Update available: ${formatMoviesVersionLabel(next.name)}"
+                                    updateStatus = if (next.code == currentCode && onRotator) {
+                                        "Stable ${formatMoviesVersionLabel(next.name)} is available."
+                                    } else {
+                                        "Update available: ${formatMoviesVersionLabel(next.name)}"
+                                    }
+                                }
+                                next.code < currentCode && onRotator -> {
+                                    updateStatus = "You're on ${formatMoviesVersionLabel(MoviesUpdater.installedVersionName(context))} (ahead of ${formatMoviesVersionLabel(next.name)})."
+                                }
+                                else -> {
+                                    updateStatus = "You're on the latest version (${formatMoviesVersionLabel(next.name)})."
                                 }
                             }
                         } catch (e: CancellationException) {
@@ -211,14 +215,18 @@ internal fun MoviesSupportActions(context: Context) {
                     try {
                         val release = MoviesUpdater.checkRotatorUpdate()
                         val currentCode = MoviesUpdater.installedCode(context)
+                        val currentVer = MoviesUpdater.installedVersionName(context)
+                        val onRotator = MoviesUpdater.isRotatorChannel(context)
                         when {
                             release == null -> updateStatus = "No Rotator build has been published yet."
-                            release.code == currentCode ->
-                                updateStatus = "Already on latest ${formatMoviesVersionLabel(release.name)}."
                             release.code < currentCode ->
                                 updateStatus = "Installed build (#$currentCode) is already newer than latest ${formatMoviesVersionLabel(release.name)} (#${release.code})."
+                            release.code == currentCode && onRotator && release.name.equals(currentVer, ignoreCase = true) ->
+                                updateStatus = "Already on latest ${formatMoviesVersionLabel(release.name)}."
+                            release.code == currentCode && onRotator && MoviesRemoteNoticeManager.compareSemver(release.name, currentVer) <= 0 ->
+                                updateStatus = "Installed build (${formatMoviesVersionLabel(currentVer)}) is already newer than latest ${formatMoviesVersionLabel(release.name)}."
                             else -> {
-                                availableAllowSameCode = false
+                                availableAllowSameCode = (release.code == currentCode)
                                 availableIsRotatorPrompt = true
                                 availableUpdate = release
                                 updateStatus = "${formatMoviesVersionLabel(release.name)} is ready to install."
