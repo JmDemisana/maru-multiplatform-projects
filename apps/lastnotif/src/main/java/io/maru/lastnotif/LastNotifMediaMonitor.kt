@@ -18,7 +18,8 @@ object LastNotifMediaMonitor {
         val album: String,
         val duration: Long,
         val isPlaying: Boolean,
-        val packageName: String
+        val packageName: String,
+        val position: Long = 0L
     ) {
         fun trackKey() = "$artist - $title"
     }
@@ -85,6 +86,7 @@ object LastNotifMediaMonitor {
         var artist = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST)
         val album = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM) ?: ""
         val duration = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION)
+        val position = controller.playbackState?.position ?: 0L
 
         if (title.isNullOrBlank()) {
             title = metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
@@ -107,7 +109,8 @@ object LastNotifMediaMonitor {
                 album = cleanAlbum,
                 duration = if (duration > 0) duration else 0L,
                 isPlaying = isPlaying,
-                packageName = controller.packageName ?: ""
+                packageName = controller.packageName ?: "",
+                position = if (position > 0) position else 0L
             )
         } else null
     }

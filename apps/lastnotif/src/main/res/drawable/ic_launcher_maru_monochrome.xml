@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Themed icon silhouette for Maru Audio. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Cassette outline (outer shell minus tape window) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M35,38 L73,38 A4,4 0 0 1 77,42 L77,66 A4,4 0 0 1 73,70 L35,70 A4,4 0 0 1 31,66 L31,42 A4,4 0 0 1 35,38 Z M38,44 L70,44 A2,2 0 0 1 72,46 L72,61 A2,2 0 0 1 70,63 L38,63 A2,2 0 0 1 36,61 L36,46 A2,2 0 0 1 38,44 Z" />
+
+    <!-- Reel rings -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M49.2,53 A4.2,4.2 0 1 1 40.8,53 A4.2,4.2 0 1 1 49.2,53 Z M47.7,53 A2.7,2.7 0 1 1 42.3,53 A2.7,2.7 0 1 1 47.7,53 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M67.2,53 A4.2,4.2 0 1 1 58.8,53 A4.2,4.2 0 1 1 67.2,53 Z M65.7,53 A2.7,2.7 0 1 1 60.3,53 A2.7,2.7 0 1 1 65.7,53 Z" />
+
+    <!-- Label strip and tape head notch -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M41,64.8 L67,64.8 L67,66.4 L41,66.4 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M48,67.4 L60,67.4 L60,69 L48,69 Z" />
+</vector>

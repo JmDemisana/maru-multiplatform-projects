@@ -1,0 +1,131 @@
+name: Maru Audio Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "maru-audio-v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: maru-audio-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: gradle
+
+      - name: Prepare Android SDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || find "$SDK" -name sdkmanager -type f -print -quit)"
+          yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK" "platforms;android-36" "build-tools;36.1.0" > /dev/null
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+      - name: Resolve Stable version
+        run: |
+          set -euo pipefail
+          REL_NUM=$(tr -d '[:space:]' < MARU_AUDIO_RELEASE 2>/dev/null || echo "3")
+          REL_INT=$((10#$REL_NUM))
+          VERSION_NAME="${REL_INT}"
+          DISPLAY_LABEL="Release ${REL_INT}"
+          VERSION_CODE=$((REL_INT * 1000))
+          echo "MARU_AUDIO_VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "MARU_AUDIO_VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+          echo "DISPLAY_LABEL=$DISPLAY_LABEL" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=maru-audio-r${REL_INT}" >> "$GITHUB_ENV"
+          echo "Building Maru Audio $DISPLAY_LABEL (versionName=$VERSION_NAME, code=$VERSION_CODE)"
+
+      - name: Prepare signing key
+        env:
+          LASTNOTIF_KEYSTORE_B64: ${{ secrets.LASTNOTIF_KEYSTORE_B64 }}
+          LASTNOTIF_KEYSTORE_PASSWORD: ${{ secrets.LASTNOTIF_KEYSTORE_PASSWORD }}
+          LASTNOTIF_KEY_ALIAS: ${{ secrets.LASTNOTIF_KEY_ALIAS }}
+          LASTNOTIF_KEY_PASSWORD: ${{ secrets.LASTNOTIF_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p apps/lastnotif/keystore
+          printf '%s' "$LASTNOTIF_KEYSTORE_B64" | base64 --decode > apps/lastnotif/keystore/release.keystore
+          {
+            printf 'storeFile=keystore/release.keystore\n'
+            printf 'storePassword=%s\n' "$LASTNOTIF_KEYSTORE_PASSWORD"
+            printf 'keyAlias=%s\n' "$LASTNOTIF_KEY_ALIAS"
+            printf 'keyPassword=%s\n' "$LASTNOTIF_KEY_PASSWORD"
+          } > apps/lastnotif/keystore.properties
+
+      - name: Test and build Maru Audio Release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :apps:lastnotif:testDebugUnitTest :apps:lastnotif:assembleRelease --console=plain
+
+      - name: Verify and stage APK
+        run: |
+          APK=$(find apps/lastnotif/build/outputs/apk/release -name '*.apk' -print -quit)
+          test -f "$APK"
+          "$ANDROID_HOME/build-tools/36.1.0/apksigner" verify --print-certs "$APK"
+          mkdir -p out
+          cp "$APK" out/maru-audio-latest.apk
+          cp "$APK" "out/maru-audio-r${MARU_AUDIO_VERSION_NAME}.apk"
+          (cd out && sha256sum maru-audio-latest.apk > SHA256SUMS.txt)
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          apk = Path('out/maru-audio-latest.apk')
+          digest = Path('out/SHA256SUMS.txt').read_text().split()[0]
+          Path('out/update.json').write_text(json.dumps({
+              'versionName': os.environ['MARU_AUDIO_VERSION_NAME'],
+              'displayLabel': os.environ['DISPLAY_LABEL'],
+              'versionCode': int(os.environ['MARU_AUDIO_VERSION_CODE']),
+              'sha256': digest,
+              'apkSize': apk.stat().st_size,
+          }) + '\n')
+          PY
+
+      - name: Publish versioned Stable release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          name: Maru Audio ${{ env.DISPLAY_LABEL }}
+          draft: false
+          prerelease: false
+          make_latest: "false"
+          fail_on_unmatched_files: true
+          files: |
+            out/maru-audio-r${{ env.MARU_AUDIO_VERSION_NAME }}.apk
+            out/maru-audio-latest.apk
+            out/SHA256SUMS.txt
+            out/update.json
+
+      - name: Update rolling maru-audio-latest release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: maru-audio-latest
+          target_commitish: ${{ github.sha }}
+          name: Maru Audio Latest (${{ env.DISPLAY_LABEL }})
+          draft: false
+          prerelease: false
+          make_latest: "false"
+          fail_on_unmatched_files: true
+          files: |
+            out/maru-audio-latest.apk
+            out/SHA256SUMS.txt
+            out/update.json

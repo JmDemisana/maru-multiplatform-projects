@@ -24,24 +24,8 @@ class LastNotifNotificationManager(private val context: Context) {
         const val ID_ALERT = 13001
         const val ID_KEEPALIVE = 13000
 
-        fun applyFormat(fmt: String, title: String, artist: String, album: String, pollingMethod: String): String {
-            if (fmt.isBlank()) return title
-            val resolvedSource = when {
-                pollingMethod.isNotEmpty() -> pollingMethod
-                else -> "Media Player"
-            }
-            return fmt
-                .replace("{song_name}", title, ignoreCase = true)
-                .replace("{title}", title, ignoreCase = true)
-                .replace("{track}", title, ignoreCase = true)
-                .replace("{song}", title, ignoreCase = true)
-                .replace("{artist}", artist, ignoreCase = true)
-                .replace("{album}", album, ignoreCase = true)
-                .replace("{source}", resolvedSource, ignoreCase = true)
-                .replace("{media_player}", resolvedSource, ignoreCase = true)
-                .replace("{player}", resolvedSource, ignoreCase = true)
-                .replace("{polling_method}", resolvedSource, ignoreCase = true)
-        }
+        fun applyFormat(fmt: String, title: String, artist: String, album: String, pollingMethod: String): String =
+            LastNotifFormat.applyFormat(fmt, title, artist, album, pollingMethod)
     }
 
     init {
@@ -53,7 +37,6 @@ class LastNotifNotificationManager(private val context: Context) {
             Log.w(TAG, "NotificationManager unavailable; channels not created.")
             return
         }
-
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val alerts = NotificationChannel(
                 CHANNEL_ALERTS,
@@ -102,16 +85,17 @@ class LastNotifNotificationManager(private val context: Context) {
             .build()
     }
 
-    fun postSongAlert(title: String, artist: String, album: String,
-                      mainFmt: String, subFmt: String, pollingMethod: String) {
-        val mainText = applyFormat(mainFmt, title, artist, album, pollingMethod)
-        val subText = applyFormat(subFmt, title, artist, album, pollingMethod)
-        Log.d(TAG, "Posting song alert: $mainText / $subText")
+    fun postSongAlert(
+        title: String,
+        artist: String,
+        album: String,
+        mainFmt: String,
+        subFmt: String,
+        pollingMethod: String
+    ) {
+        val mainText = LastNotifFormat.applyFormat(mainFmt, title, artist, album, pollingMethod)
+        val subText = LastNotifFormat.applyFormat(subFmt, title, artist, album, pollingMethod)
         post(mainText, subText, pollingMethod)
-    }
-
-    fun postTestAlert() {
-        post("LastNotif Connected", "Smart band notification sync is working!", "Test")
     }
 
     fun sendAlert(title: String, body: String) {
@@ -120,18 +104,13 @@ class LastNotifNotificationManager(private val context: Context) {
 
     private fun post(main: String, sub: String, source: String = "Alert") {
         val nm = nm ?: return
-
         CoroutineScope(Dispatchers.IO).launch {
-            try {
-                prefs.setLastAlert(main, sub, source)
-            } catch (_: Exception) {}
+            runCatching { prefs.setLastAlert(main, sub, source) }
         }
-
         val tapIntent = PendingIntent.getActivity(
             context, 0, Intent(context, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-
         val n = NotificationCompat.Builder(context, CHANNEL_ALERTS)
             .setSmallIcon(R.drawable.ic_launcher_lastnotif_monochrome)
             .setContentTitle(main)
@@ -143,7 +122,6 @@ class LastNotifNotificationManager(private val context: Context) {
             .setDefaults(NotificationCompat.DEFAULT_ALL)
             .setGroup("LASTNOTIF_ALERTS")
             .build()
-
         nm.notify(ID_ALERT, n)
     }
 }

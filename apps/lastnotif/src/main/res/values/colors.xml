@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="colorPrimary">#1a1a2e</color>
-    <color name="colorPrimaryDark">#16213e</color>
-    <color name="colorAccent">#e85d9f</color>
+    <color name="colorPrimary">#202327</color>
+    <color name="colorPrimaryDark">#111213</color>
+    <color name="colorAccent">#2A7FFF</color>
+    <color name="maru_window_bg">#111315</color>
 </resources>

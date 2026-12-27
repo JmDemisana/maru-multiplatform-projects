@@ -1,17 +1,30 @@
 package io.maru.lastnotif
 
-import android.util.Log
 import com.google.gson.Gson
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
 
 object LastNotifApiClient {
-    private const val TAG = "LastNotifApiClient"
-    private const val BASE = "https://maruchansquigle.vercel.app/api/auth"
-    private val client = OkHttpClient()
+    private const val LASTFM_BASE = "https://ws.audioscrobbler.com/2.0/"
+    private const val API_KEY = LastFmScrobbler.API_KEY
+    private const val FRESH_TTL_MS = 10L * 60L * 1000L // 10 minutes
+    private const val STALE_TTL_MS = 7L * 24L * 60L * 60L * 1000L // 7 days
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    private val namiRecClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(50, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .build()
+
     private val gson = Gson()
 
     data class NowPlayingResult(
@@ -23,30 +36,6 @@ object LastNotifApiClient {
         fun trackKey() = "$artist - $title"
     }
 
-    fun getNowPlaying(username: String): NowPlayingResult? {
-        return try {
-            val url = "$BASE?route=lastfm/now-playing&username=${encode(username)}&fast=1"
-            val json = fetchJson(url) ?: return null
-            val root = gson.fromJson(json, Map::class.java)
-            val track = root["track"] as? Map<*, *> ?: return null
-
-            NowPlayingResult(
-                title = track["title"] as? String ?: "",
-                artist = track["artist"] as? String ?: "",
-                album = track["album"] as? String ?: "",
-                isPlaying = track["nowPlaying"] as? Boolean ?: false
-            )
-        } catch (e: Exception) {
-            Log.w(TAG, "getNowPlaying error: ${e.message}")
-            null
-        }
-    }
-
-    private const val LASTFM_BASE = "https://ws.audioscrobbler.com/2.0/"
-    private const val API_KEY = LastFmScrobbler.API_KEY
-    private const val NAMIREC_URL = "https://maruchansquigle.vercel.app/api/namitalk-chat"
-
-    // --- User Info & Profile ---
     data class UserProfile(
         val username: String = "",
         val realName: String = "",
@@ -68,12 +57,20 @@ object LastNotifApiClient {
     data class TopItem(
         val rank: Int,
         val name: String,
-        val subtext: String, // e.g. Artist name or play count
+        val subtext: String,
         val playcount: Long = 0L,
         val artworkUrl: String? = null
     )
 
-    // --- NamiRec Data Structures ---
+    data class ArtistDetailInfo(
+        val name: String,
+        val bioSummary: String = "",
+        val listeners: Long = 0L,
+        val playcount: Long = 0L,
+        val tags: List<String> = emptyList(),
+        val artworkUrl: String? = null
+    )
+
     data class NamiRecTrackInput(
         val typed: String,
         val trackName: String?,
@@ -88,7 +85,8 @@ object LastNotifApiClient {
         val summary: String = "",
         val vibeTags: List<String> = emptyList(),
         val similarGroup: NamiGroupReview? = null,
-        val outlierGroup: NamiGroupReview? = null
+        val outlierGroup: NamiGroupReview? = null,
+        val isFallback: Boolean = false
     )
 
     data class NamiGroupReview(
@@ -105,11 +103,33 @@ object LastNotifApiClient {
         return url
     }
 
-    fun getUserInfo(username: String): UserProfile? {
+    /**
+     * Queries Last.fm directly for the user's live Now Playing track so Receiver mode
+     * never depends on retired web proxy domains.
+     */
+    fun getNowPlaying(username: String): NowPlayingResult? {
+        val cleanUser = username.trim()
+        if (cleanUser.isEmpty()) return null
+        return try {
+            val recent = getRecentTracks(cleanUser, limit = 1)
+            val top = recent.firstOrNull() ?: return null
+            NowPlayingResult(
+                title = top.title,
+                artist = top.artist,
+                album = top.album,
+                isPlaying = top.isNowPlaying
+            )
+        } catch (e: Exception) {
+            System.err.println("[LastNotifApiClient] getNowPlaying error: ${e.message}")
+            null
+        }
+    }
+
+    fun getUserInfo(username: String, forceRefresh: Boolean = false): UserProfile? {
         if (username.isBlank()) return null
         return try {
             val url = "$LASTFM_BASE?method=user.getinfo&user=${encode(username)}&api_key=$API_KEY&format=json"
-            val json = fetchJson(url) ?: return null
+            val json = fetchJsonCached("lastfm:userinfo:${username.trim().lowercase()}", url, forceRefresh) ?: return null
             val root = gson.fromJson(json, Map::class.java)
             val userMap = root["user"] as? Map<*, *> ?: return null
 
@@ -118,13 +138,13 @@ object LastNotifApiClient {
             val playcount = (userMap["playcount"] as? String)?.toLongOrNull() ?: 0L
             val regObj = userMap["registered"] as? Map<*, *>
             val regTime = (regObj?.get("unixtime") as? String)?.toLongOrNull() ?: 0L
-            val images = userMap["image"] as? List<Map<*, *>>
-            val avatar = images?.lastOrNull()?.get("#text") as? String
+            val images = userMap["image"] as? List<*>
+            val avatar = (images?.lastOrNull() as? Map<*, *>)?.get("#text") as? String
             val urlStr = userMap["url"] as? String ?: ""
 
             UserProfile(name, realName, playcount, regTime, cleanLastFmArtwork(avatar), urlStr)
         } catch (e: Exception) {
-            Log.w(TAG, "getUserInfo error", e)
+            System.err.println("[LastNotifApiClient] getUserInfo error: ${e.message}")
             null
         }
     }
@@ -153,22 +173,27 @@ object LastNotifApiClient {
                 val isNowPlaying = attrObj?.get("nowplaying") == "true"
                 val dateObj = t["date"] as? Map<*, *>
                 val uts = (dateObj?.get("uts") as? String)?.toLongOrNull()
-                val images = t["image"] as? List<Map<*, *>>
-                val artwork = images?.lastOrNull()?.get("#text") as? String
+                val images = t["image"] as? List<*>
+                val artwork = (images?.lastOrNull() as? Map<*, *>)?.get("#text") as? String
 
                 ScrobbleItem(name, artistName, albumName, uts, isNowPlaying, cleanLastFmArtwork(artwork))
             }
         } catch (e: Exception) {
-            Log.w(TAG, "getRecentTracks error", e)
+            System.err.println("[LastNotifApiClient] getRecentTracks error: ${e.message}")
             emptyList()
         }
     }
 
-    fun getTopTracks(username: String, period: String = "1month", limit: Int = 10): List<TopItem> {
+    fun getTopTracks(
+        username: String,
+        period: String = "1month",
+        limit: Int = 10,
+        forceRefresh: Boolean = false
+    ): List<TopItem> {
         if (username.isBlank()) return emptyList()
         return try {
             val url = "$LASTFM_BASE?method=user.gettoptracks&user=${encode(username)}&period=$period&limit=$limit&api_key=$API_KEY&format=json"
-            val json = fetchJson(url) ?: return emptyList()
+            val json = fetchJsonCached("lastfm:toptracks:${username.trim().lowercase()}:$period:$limit", url, forceRefresh) ?: return emptyList()
             val root = gson.fromJson(json, Map::class.java)
             val topObj = root["toptracks"] as? Map<*, *> ?: return emptyList()
             val trackList = (topObj["track"] as? List<*>)?.filterIsInstance<Map<*, *>>() ?: emptyList()
@@ -178,24 +203,29 @@ object LastNotifApiClient {
                 val artistObj = t["artist"] as? Map<*, *>
                 val artistName = artistObj?.get("name") as? String ?: ""
                 val playcount = (t["playcount"] as? String)?.toLongOrNull() ?: 0L
-                val images = t["image"] as? List<Map<*, *>>
-                val artwork = images?.lastOrNull()?.get("#text") as? String
+                val images = t["image"] as? List<*>
+                val artwork = (images?.lastOrNull() as? Map<*, *>)?.get("#text") as? String
                 val attrObj = t["@attr"] as? Map<*, *>
                 val rank = (attrObj?.get("rank") as? String)?.toIntOrNull() ?: (idx + 1)
 
                 TopItem(rank, name, artistName, playcount, cleanLastFmArtwork(artwork))
             }
         } catch (e: Exception) {
-            Log.w(TAG, "getTopTracks error", e)
+            System.err.println("[LastNotifApiClient] getTopTracks error: ${e.message}")
             emptyList()
         }
     }
 
-    fun getTopArtists(username: String, period: String = "1month", limit: Int = 10): List<TopItem> {
+    fun getTopArtists(
+        username: String,
+        period: String = "1month",
+        limit: Int = 10,
+        forceRefresh: Boolean = false
+    ): List<TopItem> {
         if (username.isBlank()) return emptyList()
         return try {
             val url = "$LASTFM_BASE?method=user.gettopartists&user=${encode(username)}&period=$period&limit=$limit&api_key=$API_KEY&format=json"
-            val json = fetchJson(url) ?: return emptyList()
+            val json = fetchJsonCached("lastfm:topartists:${username.trim().lowercase()}:$period:$limit", url, forceRefresh) ?: return emptyList()
             val root = gson.fromJson(json, Map::class.java)
             val topObj = root["topartists"] as? Map<*, *> ?: return emptyList()
             val list = (topObj["artist"] as? List<*>)?.filterIsInstance<Map<*, *>>() ?: emptyList()
@@ -208,16 +238,21 @@ object LastNotifApiClient {
                 TopItem(rank, name, "$playcount scrobbles", playcount, null)
             }
         } catch (e: Exception) {
-            Log.w(TAG, "getTopArtists error", e)
+            System.err.println("[LastNotifApiClient] getTopArtists error: ${e.message}")
             emptyList()
         }
     }
 
-    fun getTopAlbums(username: String, period: String = "1month", limit: Int = 10): List<TopItem> {
+    fun getTopAlbums(
+        username: String,
+        period: String = "1month",
+        limit: Int = 10,
+        forceRefresh: Boolean = false
+    ): List<TopItem> {
         if (username.isBlank()) return emptyList()
         return try {
             val url = "$LASTFM_BASE?method=user.gettopalbums&user=${encode(username)}&period=$period&limit=$limit&api_key=$API_KEY&format=json"
-            val json = fetchJson(url) ?: return emptyList()
+            val json = fetchJsonCached("lastfm:topalbums:${username.trim().lowercase()}:$period:$limit", url, forceRefresh) ?: return emptyList()
             val root = gson.fromJson(json, Map::class.java)
             val topObj = root["topalbums"] as? Map<*, *> ?: return emptyList()
             val list = (topObj["album"] as? List<*>)?.filterIsInstance<Map<*, *>>() ?: emptyList()
@@ -227,14 +262,14 @@ object LastNotifApiClient {
                 val artistObj = alb["artist"] as? Map<*, *>
                 val artistName = artistObj?.get("name") as? String ?: ""
                 val playcount = (alb["playcount"] as? String)?.toLongOrNull() ?: 0L
-                val images = alb["image"] as? List<Map<*, *>>
-                val artwork = images?.lastOrNull()?.get("#text") as? String
+                val images = alb["image"] as? List<*>
+                val artwork = (images?.lastOrNull() as? Map<*, *>)?.get("#text") as? String
                 val attrObj = alb["@attr"] as? Map<*, *>
                 val rank = (attrObj?.get("rank") as? String)?.toIntOrNull() ?: (idx + 1)
                 TopItem(rank, name, artistName, playcount, cleanLastFmArtwork(artwork))
             }
         } catch (e: Exception) {
-            Log.w(TAG, "getTopAlbums error", e)
+            System.err.println("[LastNotifApiClient] getTopAlbums error: ${e.message}")
             emptyList()
         }
     }
@@ -243,7 +278,7 @@ object LastNotifApiClient {
         if (artist.isBlank() || track.isBlank()) return emptyList()
         return try {
             val url = "$LASTFM_BASE?method=track.getsimilar&artist=${encode(artist)}&track=${encode(track)}&limit=$limit&api_key=$API_KEY&format=json"
-            val json = fetchJson(url) ?: return emptyList()
+            val json = fetchJsonCached("lastfm:simtracks:${artist.trim().lowercase()}:${track.trim().lowercase()}:$limit", url, false) ?: return emptyList()
             val root = gson.fromJson(json, Map::class.java)
             val simObj = root["similartracks"] as? Map<*, *> ?: return emptyList()
             val list = (simObj["track"] as? List<*>)?.filterIsInstance<Map<*, *>>() ?: emptyList()
@@ -255,25 +290,16 @@ object LastNotifApiClient {
                 name to artistName
             }
         } catch (e: Exception) {
-            Log.w(TAG, "getSimilarTracks error", e)
+            System.err.println("[LastNotifApiClient] getSimilarTracks error: ${e.message}")
             emptyList()
         }
     }
 
-    data class ArtistDetailInfo(
-        val name: String,
-        val bioSummary: String = "",
-        val listeners: Long = 0L,
-        val playcount: Long = 0L,
-        val tags: List<String> = emptyList(),
-        val artworkUrl: String? = null
-    )
-
-    fun getArtistInfo(artist: String): ArtistDetailInfo? {
+    fun getArtistInfo(artist: String, forceRefresh: Boolean = false): ArtistDetailInfo? {
         if (artist.isBlank()) return null
         return try {
             val url = "$LASTFM_BASE?method=artist.getinfo&artist=${encode(artist)}&autocorrect=1&api_key=$API_KEY&format=json"
-            val json = fetchJson(url) ?: return null
+            val json = fetchJsonCached("lastfm:artistinfo:${artist.trim().lowercase()}", url, forceRefresh) ?: return null
             val root = gson.fromJson(json, Map::class.java)
             val artistMap = root["artist"] as? Map<*, *> ?: return null
 
@@ -288,8 +314,8 @@ object LastNotifApiClient {
             val tagsObj = artistMap["tags"] as? Map<*, *>
             val tagsList = (tagsObj?.get("tag") as? List<*>)?.mapNotNull { (it as? Map<*, *>)?.get("name") as? String } ?: emptyList()
 
-            val images = artistMap["image"] as? List<Map<*, *>>
-            val artwork = images?.lastOrNull()?.get("#text") as? String
+            val images = artistMap["image"] as? List<*>
+            val artwork = (images?.lastOrNull() as? Map<*, *>)?.get("#text") as? String
 
             ArtistDetailInfo(
                 name = name,
@@ -300,7 +326,7 @@ object LastNotifApiClient {
                 artworkUrl = cleanLastFmArtwork(artwork)
             )
         } catch (e: Exception) {
-            Log.w(TAG, "getArtistInfo error", e)
+            System.err.println("[LastNotifApiClient] getArtistInfo error: ${e.message}")
             null
         }
     }
@@ -309,7 +335,7 @@ object LastNotifApiClient {
         if (artist.isBlank()) return emptyList()
         return try {
             val url = "$LASTFM_BASE?method=artist.gettoptracks&artist=${encode(artist)}&autocorrect=1&limit=$limit&api_key=$API_KEY&format=json"
-            val json = fetchJson(url) ?: return emptyList()
+            val json = fetchJsonCached("lastfm:artisttracks:${artist.trim().lowercase()}:$limit", url, false) ?: return emptyList()
             val root = gson.fromJson(json, Map::class.java)
             val topObj = root["toptracks"] as? Map<*, *> ?: return emptyList()
             val trackList = (topObj["track"] as? List<*>)?.filterIsInstance<Map<*, *>>() ?: emptyList()
@@ -317,13 +343,12 @@ object LastNotifApiClient {
             trackList.mapIndexed { idx, t ->
                 val name = t["name"] as? String ?: ""
                 val playcount = (t["playcount"] as? String)?.toLongOrNull() ?: 0L
-                val images = t["image"] as? List<Map<*, *>>
-                val artwork = images?.lastOrNull()?.get("#text") as? String
-                val rank = idx + 1
-                TopItem(rank, name, artist, playcount, cleanLastFmArtwork(artwork))
+                val images = t["image"] as? List<*>
+                val artwork = (images?.lastOrNull() as? Map<*, *>)?.get("#text") as? String
+                TopItem(idx + 1, name, artist, playcount, cleanLastFmArtwork(artwork))
             }
         } catch (e: Exception) {
-            Log.w(TAG, "getArtistTopTracks error", e)
+            System.err.println("[LastNotifApiClient] getArtistTopTracks error: ${e.message}")
             emptyList()
         }
     }
@@ -332,7 +357,7 @@ object LastNotifApiClient {
         if (artist.isBlank()) return emptyList()
         return try {
             val url = "$LASTFM_BASE?method=artist.gettopalbums&artist=${encode(artist)}&autocorrect=1&limit=$limit&api_key=$API_KEY&format=json"
-            val json = fetchJson(url) ?: return emptyList()
+            val json = fetchJsonCached("lastfm:artistalbums:${artist.trim().lowercase()}:$limit", url, false) ?: return emptyList()
             val root = gson.fromJson(json, Map::class.java)
             val topObj = root["topalbums"] as? Map<*, *> ?: return emptyList()
             val albumList = (topObj["album"] as? List<*>)?.filterIsInstance<Map<*, *>>() ?: emptyList()
@@ -340,13 +365,12 @@ object LastNotifApiClient {
             albumList.mapIndexed { idx, a ->
                 val name = a["name"] as? String ?: ""
                 val playcount = (a["playcount"] as? String)?.toLongOrNull() ?: 0L
-                val images = a["image"] as? List<Map<*, *>>
-                val artwork = images?.lastOrNull()?.get("#text") as? String
-                val rank = idx + 1
-                TopItem(rank, name, artist, playcount, cleanLastFmArtwork(artwork))
+                val images = a["image"] as? List<*>
+                val artwork = (images?.lastOrNull() as? Map<*, *>)?.get("#text") as? String
+                TopItem(idx + 1, name, artist, playcount, cleanLastFmArtwork(artwork))
             }
         } catch (e: Exception) {
-            Log.w(TAG, "getArtistTopAlbums error", e)
+            System.err.println("[LastNotifApiClient] getArtistTopAlbums error: ${e.message}")
             emptyList()
         }
     }
@@ -355,14 +379,14 @@ object LastNotifApiClient {
         if (artist.isBlank()) return emptyList()
         return try {
             val url = "$LASTFM_BASE?method=artist.getsimilar&artist=${encode(artist)}&autocorrect=1&limit=$limit&api_key=$API_KEY&format=json"
-            val json = fetchJson(url) ?: return emptyList()
+            val json = fetchJsonCached("lastfm:simartists:${artist.trim().lowercase()}:$limit", url, false) ?: return emptyList()
             val root = gson.fromJson(json, Map::class.java)
             val simObj = root["similarartists"] as? Map<*, *> ?: return emptyList()
             val list = (simObj["artist"] as? List<*>)?.filterIsInstance<Map<*, *>>() ?: emptyList()
 
             list.mapNotNull { a -> a["name"] as? String }
         } catch (e: Exception) {
-            Log.w(TAG, "getSimilarArtists error", e)
+            System.err.println("[LastNotifApiClient] getSimilarArtists error: ${e.message}")
             emptyList()
         }
     }
@@ -383,99 +407,166 @@ object LastNotifApiClient {
                 name to artistName
             }
         } catch (e: Exception) {
-            Log.w(TAG, "searchTracks error", e)
+            System.err.println("[LastNotifApiClient] searchTracks error: ${e.message}")
             emptyList()
         }
     }
 
-    // --- Generate NamiRec Monthly Recap ---
+    /**
+     * Native NamiRec recap request hitting the live Vercel API (with Pages fallback).
+     * Mirrors api/namitalk-chat.ts monthly-songs contract (1-based songIndexes 1..10).
+     */
     fun generateMonthlyRecap(
         displayName: String,
         monthLabel: String,
         tracks: List<NamiRecTrackInput>,
         language: String = "en"
-    ): NamiMonthlyReview? {
-        return try {
-            val bodyMap = mapOf(
-                "mode" to "monthly-songs",
-                "language" to language,
-                "displayName" to displayName,
-                "monthLabel" to monthLabel,
-                "message" to "Create my $monthLabel songs recap.",
-                "monthlySongs" to tracks.take(10)
-            )
+    ): NamiMonthlyReview {
+        val isJa = language.equals("ja", ignoreCase = true)
+        val cleanMonth = monthLabel.trim().ifEmpty { if (isJa) "今月" else "This month" }
+        val bodyMap = mapOf(
+            "mode" to "monthly-songs",
+            "language" to if (isJa) "ja" else "en",
+            "displayName" to displayName.trim(),
+            "monthLabel" to cleanMonth,
+            "message" to if (isJa) "${cleanMonth}の曲まとめを作って。" else "Create my $cleanMonth songs recap.",
+            "monthlySongs" to tracks.take(10)
+        )
+        val jsonBody = gson.toJson(bodyMap)
+        val endpoints = listOf(
+            MaruAudioEndpoints.NAMIREC_API_URL,
+            MaruAudioEndpoints.NAMIREC_API_FALLBACK_URL
+        )
 
-            val jsonBody = gson.toJson(bodyMap)
-            val request = Request.Builder()
-                .url(NAMIREC_URL)
-                .header("Content-Type", "application/json")
-                .header("Accept", "application/json")
-                .post(jsonBody.toRequestBody("application/json".toMediaTypeOrNull()))
-                .build()
+        for (endpoint in endpoints) {
+            try {
+                val request = Request.Builder()
+                    .url(endpoint)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json")
+                    .header("User-Agent", MaruAudioEndpoints.BROWSER_USER_AGENT)
+                    .post(jsonBody.toRequestBody("application/json".toMediaTypeOrNull()))
+                    .build()
 
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    Log.w(TAG, "NamiRec returned HTTP ${response.code}")
-                    return generateFallbackReview(displayName, monthLabel, tracks)
-                }
-                val respBody = response.body?.string() ?: return generateFallbackReview(displayName, monthLabel, tracks)
-                val parsed = gson.fromJson(respBody, Map::class.java)
-                val reviewMap = parsed["review"] as? Map<*, *> ?: return generateFallbackReview(displayName, monthLabel, tracks)
+                namiRecClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        System.err.println("[LastNotifApiClient] NamiRec HTTP ${response.code} from $endpoint")
+                        return@use
+                    }
+                    val respBody = response.body?.string() ?: return@use
+                    val parsed = gson.fromJson(respBody, Map::class.java)
+                    val reviewMap = parsed["review"] as? Map<*, *> ?: return@use
 
-                val title = reviewMap["title"] as? String ?: "$monthLabel Recap"
-                val summary = reviewMap["summary"] as? String ?: ""
-                val vibeTags = (reviewMap["vibeTags"] as? List<*>)?.filterIsInstance<String>() ?: listOf("Music", "Vocaloid", "Energetic")
+                    val title = (reviewMap["title"] as? String)?.trim().orEmpty().ifEmpty { "$cleanMonth Recap" }
+                    val summary = (reviewMap["summary"] as? String)?.trim().orEmpty()
+                    val vibeTags = (reviewMap["vibeTags"] as? List<*>)
+                        ?.filterIsInstance<String>()
+                        ?.map { it.trim() }
+                        ?.filter { it.isNotEmpty() }
+                        ?.take(5)
+                        ?: emptyList()
 
-                val simGroupObj = reviewMap["similarGroup"] as? Map<*, *>
-                val similarGroup = simGroupObj?.let {
-                    NamiGroupReview(
-                        title = it["title"] as? String ?: "Main Flow",
-                        comment = it["comment"] as? String ?: "",
-                        songIndexes = (it["songIndexes"] as? List<*>)?.mapNotNull { n -> (n as? Number)?.toInt() } ?: listOf(0, 1, 2, 3, 4)
+                    val similarGroup = parseGroup(reviewMap["similarGroup"] as? Map<*, *>, listOf(1, 2, 3, 4, 5), if (isJa) "似た曲 5選" else "Main Flow")
+                    val outlierGroup = parseGroup(reviewMap["outlierGroup"] as? Map<*, *>, listOf(6, 7, 8, 9, 10), if (isJa) "外れ値 5選" else "Wildcard Picks")
+
+                    return NamiMonthlyReview(
+                        title = title,
+                        summary = summary,
+                        vibeTags = vibeTags.ifEmpty { listOf("Replay Loop", "Signature Mix", "Melodic", "Late Night") },
+                        similarGroup = similarGroup,
+                        outlierGroup = outlierGroup,
+                        isFallback = false
                     )
                 }
-
-                val outGroupObj = reviewMap["outlierGroup"] as? Map<*, *>
-                val outlierGroup = outGroupObj?.let {
-                    NamiGroupReview(
-                        title = it["title"] as? String ?: "Surprise Outliers",
-                        comment = it["comment"] as? String ?: "",
-                        songIndexes = (it["songIndexes"] as? List<*>)?.mapNotNull { n -> (n as? Number)?.toInt() } ?: listOf(5, 6, 7, 8, 9)
-                    )
-                }
-
-                NamiMonthlyReview(title, summary, vibeTags, similarGroup, outlierGroup)
+            } catch (e: Exception) {
+                System.err.println("[LastNotifApiClient] NamiRec error on $endpoint: ${e.message}")
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "generateMonthlyRecap error, using fallback", e)
-            generateFallbackReview(displayName, monthLabel, tracks)
         }
+
+        return generateFallbackReview(displayName, cleanMonth, tracks, isJa)
+    }
+
+    private fun parseGroup(
+        obj: Map<*, *>?,
+        defaultIndexes: List<Int>,
+        defaultTitle: String
+    ): NamiGroupReview {
+        if (obj == null) {
+            return NamiGroupReview(title = defaultTitle, comment = "", songIndexes = defaultIndexes)
+        }
+        val title = (obj["title"] as? String)?.trim().orEmpty().ifEmpty { defaultTitle }
+        val comment = (obj["comment"] as? String)?.trim().orEmpty()
+        val rawIndexes = (obj["songIndexes"] as? List<*>)?.mapNotNull { (it as? Number)?.toInt() } ?: defaultIndexes
+        val normalized = if (rawIndexes.isNotEmpty() && rawIndexes.all { it in 0..9 } && rawIndexes.contains(0)) {
+            rawIndexes.map { it + 1 }
+        } else {
+            rawIndexes
+        }.filter { it in 1..10 }.distinct().ifEmpty { defaultIndexes }
+        return NamiGroupReview(title = title, comment = comment, songIndexes = normalized)
     }
 
     private fun generateFallbackReview(
         displayName: String,
         monthLabel: String,
-        tracks: List<NamiRecTrackInput>
+        tracks: List<NamiRecTrackInput>,
+        isJa: Boolean
     ): NamiMonthlyReview {
-        val name = displayName.ifEmpty { "Senpai" }
-        val topArtist = tracks.firstOrNull()?.artistName ?: "various artists"
-        val topTrack = tracks.firstOrNull()?.trackName ?: "favorite tracks"
+        val name = displayName.trim().ifEmpty { "Senpai" }
+        val topArtist = tracks.firstOrNull()?.artistName?.takeIf { it.isNotBlank() } ?: "your favorite artists"
+        val topTrack = tracks.firstOrNull()?.trackName?.takeIf { it.isNotBlank() }
+            ?: tracks.firstOrNull()?.typed
+            ?: "your top track"
+        val count = tracks.size.coerceAtLeast(1)
+        val firstHalf = (1..minOf(5, count)).toList()
+        val secondHalf = (6..minOf(10, count)).toList()
 
-        return NamiMonthlyReview(
-            title = "$monthLabel Sonic Voyage",
-            summary = "Ehh, $name's listening taste for $monthLabel is filled with energy! You spent so much time on $topTrack by $topArtist. Not bad at all... I guess I kinda like your taste! (⁄ ⁄>⁄ ▽ ⁄<⁄ ⁄)",
-            vibeTags = listOf("High-Energy", "Melodic", "Signature Taste", "Vocaloid", "Repeat Mode"),
-            similarGroup = NamiGroupReview(
-                title = "The Power Rotation",
-                comment = "These tracks set the rhythm for your month, keeping your energy peak from start to finish!",
-                songIndexes = listOf(0, 1, 2, 3, 4).filter { it < tracks.size }
-            ),
-            outlierGroup = NamiGroupReview(
-                title = "Atmospheric Sidequests",
-                comment = "A wonderful detour from your usual heavy rotation. Surprising and refreshing selections!",
-                songIndexes = listOf(5, 6, 7, 8, 9).filter { it < tracks.size }
+        return if (isJa) {
+            NamiMonthlyReview(
+                title = "${monthLabel}のナミまとめ",
+                summary = "えっ、${name}の${monthLabel}は「${topTrack}」(${topArtist})を中心にかなり濃いローテーションだね！オフライン簡易まとめだけど、雰囲気はちゃんと伝わったよ。",
+                vibeTags = listOf("ヘビロテ", "メロディ重視", "個性派ミックス", "今月の定番"),
+                similarGroup = NamiGroupReview(
+                    title = "メインローテーション",
+                    comment = "この5曲が今月の軸になっていて、気分をぐっと引っ張っているよ。",
+                    songIndexes = firstHalf
+                ),
+                outlierGroup = NamiGroupReview(
+                    title = "気分のスパイス枠",
+                    comment = "いつもの流れから少し外れて、いいアクセントになっている5曲だね。",
+                    songIndexes = secondHalf
+                ),
+                isFallback = true
             )
-        )
+        } else {
+            NamiMonthlyReview(
+                title = "$monthLabel Sonic Tape",
+                summary = "Ehh, $name really kept $topTrack by $topArtist spinning this month! The online recap server took a breather, so Nami cut a local tape read for you instead.",
+                vibeTags = listOf("Heavy Rotation", "Melodic", "Signature Taste", "Repeat Loop"),
+                similarGroup = NamiGroupReview(
+                    title = "The Power Rotation",
+                    comment = "These five tracks anchor your whole month and keep the momentum locked in.",
+                    songIndexes = firstHalf
+                ),
+                outlierGroup = NamiGroupReview(
+                    title = "Surprise Sidequests",
+                    comment = "A fun change of pace from your core loop that keeps the tape interesting.",
+                    songIndexes = secondHalf
+                ),
+                isFallback = true
+            )
+        }
+    }
+
+    private fun fetchJsonCached(cacheKey: String, url: String, forceRefresh: Boolean): String? {
+        if (!forceRefresh) {
+            MaruAudioDiskCache.readFresh(cacheKey, FRESH_TTL_MS)?.let { return it }
+        }
+        val live = fetchJson(url)
+        if (live != null) {
+            MaruAudioDiskCache.write(cacheKey, live)
+            return live
+        }
+        return MaruAudioDiskCache.readStale(cacheKey, STALE_TTL_MS)
     }
 
     private fun fetchJson(url: String): String? {
@@ -483,11 +574,12 @@ object LastNotifApiClient {
             .url(url)
             .header("Accept", "application/json")
             .header("Cache-Control", "no-cache")
+            .header("User-Agent", MaruAudioEndpoints.BROWSER_USER_AGENT)
             .build()
 
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                Log.w(TAG, "HTTP ${response.code} from $url")
+                System.err.println("[LastNotifApiClient] HTTP ${response.code} from $url")
                 return null
             }
             return response.body?.string()

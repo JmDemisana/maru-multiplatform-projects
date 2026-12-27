@@ -28,6 +28,7 @@ fun includeIfPresent(path: String) {
 
 // Native Android & Multiplatform apps
 includeIfPresent(":apps:lastnotif")
+includeIfPresent(":apps:maru-audio-desktop")
 includeIfPresent(":apps:marucast")
 includeIfPresent(":apps:marucast-gaming")
 includeIfPresent(":apps:tup-ers")

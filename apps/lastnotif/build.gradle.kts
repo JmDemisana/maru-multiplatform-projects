@@ -1,18 +1,32 @@
+import java.util.Properties
+
 plugins {
     id("maru.android.application")
     id("maru.android.compose")
 }
 
-import java.util.Properties
+val maruAudioReleaseNumber = runCatching {
+    rootProject.file("MARU_AUDIO_RELEASE").readText().trim().toIntOrNull()
+}.getOrNull() ?: 3
+
+val resolvedVersionName = providers.environmentVariable("MARU_AUDIO_VERSION_NAME")
+    .getOrElse(maruAudioReleaseNumber.toString())
+
+val resolvedVersionCode = providers.environmentVariable("MARU_AUDIO_VERSION_CODE")
+    .orNull
+    ?.toIntOrNull()
+    ?: (maruAudioReleaseNumber * 1000)
 
 android {
     namespace = "io.maru.lastnotif"
 
     defaultConfig {
         applicationId = "io.maru.lastnotif"
-        versionCode = 6
-        versionName = "2.2.0"
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
     }
+
+    buildFeatures.buildConfig = true
 
     val keystorePropsFile = rootProject.file("apps/lastnotif/keystore.properties")
     val keystoreProps = Properties().apply {
@@ -54,6 +68,7 @@ dependencies {
     implementation(libs.compose.icons.extended)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime)
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.3")
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.viewmodel)
     implementation(libs.androidx.lifecycle.service)
@@ -73,6 +88,7 @@ dependencies {
 
     debugImplementation(libs.compose.ui.tooling)
     testImplementation(libs.junit)
+    testImplementation("org.json:json:20240303")
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
 }

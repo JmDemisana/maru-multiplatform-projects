@@ -1,13 +1,5 @@
 package io.maru.lastnotif
 
-import android.content.ActivityNotFoundException
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
-import android.content.Intent
-import android.net.Uri
-import android.util.Log
-import android.widget.Toast
 import com.google.gson.Gson
 import com.google.gson.annotations.SerializedName
 import kotlinx.coroutines.Dispatchers
@@ -22,12 +14,12 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 object ItunesClient {
-    private const val TAG = "ItunesClient"
-    private const val MIN_REQUEST_INTERVAL_MS = 250L // Rate-limit safety: 4 reqs/sec max
+    private const val MIN_REQUEST_INTERVAL_MS = 260L // Rate-limit safety: <= 4 reqs/sec
+    private const val DISK_CACHE_TTL_MS = 30L * 24L * 60L * 60L * 1000L // 30 days
 
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(8, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
         .build()
 
     private val gson = Gson()
@@ -42,7 +34,17 @@ object ItunesClient {
         val collectionName: String,
         val artworkUrl: String?,
         val appleMusicUrl: String?,
-        val previewUrl: String?
+        val previewUrl: String?,
+        val primaryGenreName: String? = null,
+        val releaseDate: String? = null
+    )
+
+    data class StreamingUrls(
+        val appleMusic: String,
+        val cider: String,
+        val spotify: String,
+        val youtubeMusic: String,
+        val tidal: String
     )
 
     private data class ItunesSearchResponse(
@@ -57,7 +59,9 @@ object ItunesClient {
         @SerializedName("collectionName") val collectionName: String?,
         @SerializedName("artworkUrl100") val artworkUrl100: String?,
         @SerializedName("trackViewUrl") val trackViewUrl: String?,
-        @SerializedName("previewUrl") val previewUrl: String?
+        @SerializedName("previewUrl") val previewUrl: String?,
+        @SerializedName("primaryGenreName") val primaryGenreName: String?,
+        @SerializedName("releaseDate") val releaseDate: String?
     )
 
     private data class ItunesArtistEntry(
@@ -72,31 +76,68 @@ object ItunesClient {
         @SerializedName("results") val results: List<ItunesArtistEntry>?
     )
 
+    fun clearMemoryCache() {
+        memoryCache.clear()
+    }
+
+    fun getStreamingUrls(
+        trackName: String,
+        artistName: String,
+        appleMusicUrl: String? = null
+    ): StreamingUrls {
+        val rawQuery = listOf(artistName.trim(), trackName.trim()).filter { it.isNotEmpty() }.joinToString(" ")
+        val encoded = URLEncoder.encode(rawQuery, "UTF-8")
+        val apple = appleMusicUrl?.takeIf { it.isNotBlank() } ?: "https://music.apple.com/search?term=$encoded"
+        return StreamingUrls(
+            appleMusic = apple,
+            cider = apple,
+            spotify = "https://open.spotify.com/search/$encoded",
+            youtubeMusic = "https://music.youtube.com/search?q=$encoded",
+            tidal = "https://listen.tidal.com/search?q=$encoded"
+        )
+    }
+
+    private suspend fun throttle() {
+        rateLimitLock.withLock {
+            val now = System.currentTimeMillis()
+            val elapsed = now - lastRequestTime
+            if (elapsed < MIN_REQUEST_INTERVAL_MS) {
+                delay(MIN_REQUEST_INTERVAL_MS - elapsed)
+            }
+            lastRequestTime = System.currentTimeMillis()
+        }
+    }
+
+    private fun upgradeArtwork(url: String?): String? = url?.let { art ->
+        art.replace("100x100bb.jpg", "600x600bb.jpg")
+            .replace("100x100bb.png", "600x600bb.png")
+    }
+
     suspend fun searchSong(
         trackName: String,
         artistName: String = "",
         country: String = "US",
         lang: String = "en_us"
     ): ItunesSongMatch? = withContext(Dispatchers.IO) {
-        val cacheKey = "song::${artistName.trim().lowercase()}::${trackName.trim().lowercase()}"
+        val cacheKey = "itunes:song::${artistName.trim().lowercase()}::${trackName.trim().lowercase()}"
         memoryCache[cacheKey]?.let { return@withContext it }
+        MaruAudioDiskCache.readFresh(cacheKey, DISK_CACHE_TTL_MS)?.let { cachedJson ->
+            runCatching { gson.fromJson(cachedJson, ItunesSongMatch::class.java) }.getOrNull()?.let {
+                memoryCache[cacheKey] = it
+                return@withContext it
+            }
+        }
 
         try {
-            rateLimitLock.withLock {
-                val now = System.currentTimeMillis()
-                val elapsed = now - lastRequestTime
-                if (elapsed < MIN_REQUEST_INTERVAL_MS) {
-                    delay(MIN_REQUEST_INTERVAL_MS - elapsed)
-                }
-                lastRequestTime = System.currentTimeMillis()
-            }
+            throttle()
             val query = if (artistName.isNotEmpty()) "$artistName $trackName" else trackName
             val encodedQuery = URLEncoder.encode(query, "UTF-8")
             val url = "https://itunes.apple.com/search?term=$encodedQuery&entity=song&limit=1&country=$country&lang=$lang&explicit=Yes"
 
             val request = Request.Builder()
                 .url(url)
-                .header("User-Agent", "LastNotif/1.0 (Android)")
+                .header("User-Agent", MaruAudioEndpoints.BROWSER_USER_AGENT)
+                .header("Accept", "application/json")
                 .get()
                 .build()
 
@@ -104,31 +145,25 @@ object ItunesClient {
                 if (!response.isSuccessful) return@withContext null
                 val body = response.body?.string() ?: return@withContext null
                 val searchRes = gson.fromJson(body, ItunesSearchResponse::class.java)
-                val entry = searchRes.results?.firstOrNull()
+                val entry = searchRes.results?.firstOrNull() ?: return@withContext null
 
-                if (entry != null) {
-                    val highResArt = entry.artworkUrl100?.let { art ->
-                        art.replace("100x100bb.jpg", "600x600bb.jpg")
-                            .replace("100x100bb.png", "600x600bb.png")
-                    }
-
-                    val match = ItunesSongMatch(
-                        trackId = entry.trackId ?: 0L,
-                        trackName = entry.trackName ?: trackName,
-                        artistName = entry.artistName ?: artistName,
-                        collectionName = entry.collectionName ?: "",
-                        artworkUrl = highResArt,
-                        appleMusicUrl = entry.trackViewUrl,
-                        previewUrl = entry.previewUrl
-                    )
-                    memoryCache[cacheKey] = match
-                    match
-                } else {
-                    null
-                }
+                val match = ItunesSongMatch(
+                    trackId = entry.trackId ?: 0L,
+                    trackName = entry.trackName ?: trackName,
+                    artistName = entry.artistName ?: artistName,
+                    collectionName = entry.collectionName ?: "",
+                    artworkUrl = upgradeArtwork(entry.artworkUrl100),
+                    appleMusicUrl = entry.trackViewUrl,
+                    previewUrl = entry.previewUrl,
+                    primaryGenreName = entry.primaryGenreName,
+                    releaseDate = entry.releaseDate
+                )
+                memoryCache[cacheKey] = match
+                MaruAudioDiskCache.write(cacheKey, gson.toJson(match))
+                match
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Failed searching iTunes for song: $artistName - $trackName", e)
+            System.err.println("[ItunesClient] searchSong failed: ${e.message}")
             null
         }
     }
@@ -139,25 +174,25 @@ object ItunesClient {
         country: String = "PH",
         lang: String = "en_us"
     ): ItunesSongMatch? = withContext(Dispatchers.IO) {
-        val cacheKey = "album::${artistName.trim().lowercase()}::${albumName.trim().lowercase()}"
+        val cacheKey = "itunes:album::${artistName.trim().lowercase()}::${albumName.trim().lowercase()}"
         memoryCache[cacheKey]?.let { return@withContext it }
+        MaruAudioDiskCache.readFresh(cacheKey, DISK_CACHE_TTL_MS)?.let { cachedJson ->
+            runCatching { gson.fromJson(cachedJson, ItunesSongMatch::class.java) }.getOrNull()?.let {
+                memoryCache[cacheKey] = it
+                return@withContext it
+            }
+        }
 
         try {
-            rateLimitLock.withLock {
-                val now = System.currentTimeMillis()
-                val elapsed = now - lastRequestTime
-                if (elapsed < MIN_REQUEST_INTERVAL_MS) {
-                    delay(MIN_REQUEST_INTERVAL_MS - elapsed)
-                }
-                lastRequestTime = System.currentTimeMillis()
-            }
+            throttle()
             val query = if (artistName.isNotEmpty()) "$artistName $albumName" else albumName
             val encodedQuery = URLEncoder.encode(query, "UTF-8")
             val url = "https://itunes.apple.com/search?term=$encodedQuery&entity=album&limit=1&country=$country&lang=$lang&explicit=Yes"
 
             val request = Request.Builder()
                 .url(url)
-                .header("User-Agent", "LastNotif/1.0 (Android)")
+                .header("User-Agent", MaruAudioEndpoints.BROWSER_USER_AGENT)
+                .header("Accept", "application/json")
                 .get()
                 .build()
 
@@ -167,25 +202,23 @@ object ItunesClient {
                 val searchRes = gson.fromJson(body, ItunesSearchResponse::class.java)
                 val entry = searchRes.results?.firstOrNull() ?: return@withContext null
 
-                val highResArt = entry.artworkUrl100?.let { art ->
-                    art.replace("100x100bb.jpg", "600x600bb.jpg")
-                        .replace("100x100bb.png", "600x600bb.png")
-                }
-
                 val match = ItunesSongMatch(
                     trackId = entry.trackId ?: 0L,
                     trackName = entry.collectionName ?: albumName,
                     artistName = entry.artistName ?: artistName,
                     collectionName = entry.collectionName ?: albumName,
-                    artworkUrl = highResArt,
+                    artworkUrl = upgradeArtwork(entry.artworkUrl100),
                     appleMusicUrl = entry.trackViewUrl,
-                    previewUrl = null
+                    previewUrl = null,
+                    primaryGenreName = entry.primaryGenreName,
+                    releaseDate = entry.releaseDate
                 )
                 memoryCache[cacheKey] = match
+                MaruAudioDiskCache.write(cacheKey, gson.toJson(match))
                 match
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Failed searching iTunes for album: $artistName - $albumName", e)
+            System.err.println("[ItunesClient] searchAlbum failed: ${e.message}")
             null
         }
     }
@@ -195,27 +228,25 @@ object ItunesClient {
         country: String = "PH",
         lang: String = "en_us"
     ): ItunesSongMatch? = withContext(Dispatchers.IO) {
-        val cacheKey = "artist::${artistName.trim().lowercase()}"
+        val cacheKey = "itunes:artist::${artistName.trim().lowercase()}"
         memoryCache[cacheKey]?.let { return@withContext it }
+        MaruAudioDiskCache.readFresh(cacheKey, DISK_CACHE_TTL_MS)?.let { cachedJson ->
+            runCatching { gson.fromJson(cachedJson, ItunesSongMatch::class.java) }.getOrNull()?.let {
+                memoryCache[cacheKey] = it
+                return@withContext it
+            }
+        }
 
         try {
-            // Step 1: Query top release/album to get accurate artist cover art
             val albumArtMatch = searchAlbum(artistName, "") ?: searchSong("", artistName)
-            
-            rateLimitLock.withLock {
-                val now = System.currentTimeMillis()
-                val elapsed = now - lastRequestTime
-                if (elapsed < MIN_REQUEST_INTERVAL_MS) {
-                    delay(MIN_REQUEST_INTERVAL_MS - elapsed)
-                }
-                lastRequestTime = System.currentTimeMillis()
-            }
+            throttle()
             val encodedQuery = URLEncoder.encode(artistName, "UTF-8")
             val url = "https://itunes.apple.com/search?term=$encodedQuery&entity=musicArtist&limit=1&country=$country&lang=$lang"
 
             val request = Request.Builder()
                 .url(url)
-                .header("User-Agent", "LastNotif/1.0 (Android)")
+                .header("User-Agent", MaruAudioEndpoints.BROWSER_USER_AGENT)
+                .header("Accept", "application/json")
                 .get()
                 .build()
 
@@ -232,13 +263,15 @@ object ItunesClient {
                     collectionName = entry?.primaryGenreName ?: (albumArtMatch?.collectionName ?: "Artist"),
                     artworkUrl = albumArtMatch?.artworkUrl,
                     appleMusicUrl = entry?.artistLinkUrl ?: albumArtMatch?.appleMusicUrl,
-                    previewUrl = null
+                    previewUrl = null,
+                    primaryGenreName = entry?.primaryGenreName
                 )
                 memoryCache[cacheKey] = match
+                MaruAudioDiskCache.write(cacheKey, gson.toJson(match))
                 match
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Failed searching iTunes for artist: $artistName", e)
+            System.err.println("[ItunesClient] searchArtist failed: ${e.message}")
             null
         }
     }
@@ -251,20 +284,14 @@ object ItunesClient {
     ): List<ItunesSongMatch> = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext emptyList()
         try {
-            rateLimitLock.withLock {
-                val now = System.currentTimeMillis()
-                val elapsed = now - lastRequestTime
-                if (elapsed < MIN_REQUEST_INTERVAL_MS) {
-                    delay(MIN_REQUEST_INTERVAL_MS - elapsed)
-                }
-                lastRequestTime = System.currentTimeMillis()
-            }
+            throttle()
             val encodedQuery = URLEncoder.encode(query.trim(), "UTF-8")
             val url = "https://itunes.apple.com/search?term=$encodedQuery&media=music&limit=$limit&country=$country&lang=$lang&explicit=Yes"
 
             val request = Request.Builder()
                 .url(url)
-                .header("User-Agent", "LastNotif/1.0 (Android)")
+                .header("User-Agent", MaruAudioEndpoints.BROWSER_USER_AGENT)
+                .header("Accept", "application/json")
                 .get()
                 .build()
 
@@ -276,18 +303,16 @@ object ItunesClient {
                         val searchRes = gson.fromJson(body, ItunesSearchResponse::class.java)
                         val items = searchRes.results ?: emptyList()
                         results = items.map { entry ->
-                            val highResArt = entry.artworkUrl100?.let { art ->
-                                art.replace("100x100bb.jpg", "600x600bb.jpg")
-                                    .replace("100x100bb.png", "600x600bb.png")
-                            }
                             ItunesSongMatch(
                                 trackId = entry.trackId ?: 0L,
                                 trackName = entry.trackName ?: query,
                                 artistName = entry.artistName ?: "",
                                 collectionName = entry.collectionName ?: "",
-                                artworkUrl = highResArt,
+                                artworkUrl = upgradeArtwork(entry.artworkUrl100),
                                 appleMusicUrl = entry.trackViewUrl,
-                                previewUrl = entry.previewUrl
+                                previewUrl = entry.previewUrl,
+                                primaryGenreName = entry.primaryGenreName,
+                                releaseDate = entry.releaseDate
                             )
                         }
                     }
@@ -313,123 +338,17 @@ object ItunesClient {
             }
             results
         } catch (e: Exception) {
-            Log.w(TAG, "Failed searchInstant for query: $query", e)
+            System.err.println("[ItunesClient] searchInstant failed: ${e.message}")
             emptyList()
         }
     }
 
-    fun openInPreferredPlayer(
-        context: Context,
-        platform: String,
-        trackName: String,
-        artistName: String,
-        appleMusicUrl: String?
-    ) {
-        // If direct track link is missing, copy search query to clipboard and notify user
-        if (appleMusicUrl.isNullOrBlank()) {
-            try {
-                val queryText = if (artistName.isNotEmpty() && trackName.isNotEmpty()) {
-                    "$artistName - $trackName"
-                } else {
-                    trackName.ifEmpty { artistName }
-                }
-                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                val clip = ClipData.newPlainText("Track", queryText)
-                clipboard?.setPrimaryClip(clip)
-
-                Toast.makeText(
-                    context,
-                    "We can't find the track link, but it is copied in case you want to search for it",
-                    Toast.LENGTH_LONG
-                ).show()
-            } catch (_: Exception) {}
-        }
-
-        try {
-            val intent = when (platform) {
-                "Spotify" -> {
-                    val encoded = URLEncoder.encode("$artistName $trackName", "UTF-8")
-                    Intent(Intent.ACTION_VIEW, Uri.parse("spotify:search:$encoded")).apply {
-                        setPackage("com.spotify.music")
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                }
-                "YouTube Music" -> {
-                    val encoded = URLEncoder.encode("$artistName $trackName", "UTF-8")
-                    Intent(Intent.ACTION_VIEW, Uri.parse("https://music.youtube.com/search?q=$encoded")).apply {
-                        setPackage("com.google.android.apps.youtube.music")
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                }
-                "Tidal" -> {
-                    val encoded = URLEncoder.encode("$artistName $trackName", "UTF-8")
-                    Intent(Intent.ACTION_VIEW, Uri.parse("tidal://search?query=$encoded")).apply {
-                        setPackage("com.aspiro.tidal")
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                }
-                else -> { // Apple Music
-                    if (!appleMusicUrl.isNullOrBlank()) {
-                        Intent(Intent.ACTION_VIEW, Uri.parse(appleMusicUrl)).apply {
-                            setPackage("com.apple.android.music")
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-                    } else {
-                        val encoded = URLEncoder.encode("$artistName $trackName", "UTF-8")
-                        Intent(Intent.ACTION_VIEW, Uri.parse("https://music.apple.com/search?term=$encoded")).apply {
-                            setPackage("com.apple.android.music")
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-                    }
-                }
-            }
-
-            try {
-                context.startActivity(intent)
-            } catch (e: ActivityNotFoundException) {
-                val fallbackUri = when (platform) {
-                    "Spotify" -> Uri.parse("https://open.spotify.com/search/${URLEncoder.encode("$artistName $trackName", "UTF-8")}")
-                    "YouTube Music" -> Uri.parse("https://music.youtube.com/search?q=${URLEncoder.encode("$artistName $trackName", "UTF-8")}")
-                    "Tidal" -> Uri.parse("https://listen.tidal.com/search?q=${URLEncoder.encode("$artistName $trackName", "UTF-8")}")
-                    else -> Uri.parse(appleMusicUrl ?: "https://music.apple.com/search?term=${URLEncoder.encode("$artistName $trackName", "UTF-8")}")
-                }
-                context.startActivity(Intent(Intent.ACTION_VIEW, fallbackUri).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                })
-            }
-        } catch (err: Exception) {
-            Log.e(TAG, "Failed launching $platform for $artistName - $trackName", err)
-        }
-    }
-
-    suspend fun openAlbumFirstTrack(
-        context: Context,
-        platform: String,
+    suspend fun resolveAlbumFirstTrack(
         albumName: String,
         artistName: String
-    ) = withContext(Dispatchers.IO) {
+    ): ItunesSongMatch? = withContext(Dispatchers.IO) {
         val trackQuery = if (artistName.isNotEmpty()) "$artistName $albumName" else albumName
-        val songMatch = searchSong(trackName = albumName, artistName = artistName)
+        searchSong(trackName = albumName, artistName = artistName)
             ?: searchInstant(trackQuery, limit = 1).firstOrNull()
-
-        withContext(Dispatchers.Main) {
-            if (songMatch != null) {
-                openInPreferredPlayer(
-                    context = context,
-                    platform = platform,
-                    trackName = songMatch.trackName,
-                    artistName = songMatch.artistName,
-                    appleMusicUrl = songMatch.appleMusicUrl
-                )
-            } else {
-                openInPreferredPlayer(
-                    context = context,
-                    platform = platform,
-                    trackName = albumName,
-                    artistName = artistName,
-                    appleMusicUrl = null
-                )
-            }
-        }
     }
 }

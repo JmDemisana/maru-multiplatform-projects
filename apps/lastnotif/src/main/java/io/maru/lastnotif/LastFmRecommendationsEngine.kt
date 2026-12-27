@@ -1,6 +1,5 @@
 package io.maru.lastnotif
 
-import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.annotations.SerializedName
 import kotlinx.coroutines.Dispatchers
@@ -15,12 +14,11 @@ import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 object LastFmRecommendationsEngine {
-    private const val TAG = "LastFmRecsEngine"
     private const val API_KEY = LastFmScrobbler.API_KEY
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
         .build()
 
     private val gson = Gson()
@@ -41,10 +39,10 @@ object LastFmRecommendationsEngine {
         val lastFmArtworkUrl: String? = null
     ) {
         val effectiveArtworkUrl: String?
-            get() = itunesMatch?.artworkUrl?.takeIf { it.isNotBlank() } ?: lastFmArtworkUrl?.takeIf { it.isNotBlank() }
+            get() = itunesMatch?.artworkUrl?.takeIf { it.isNotBlank() }
+                ?: LastNotifApiClient.cleanLastFmArtwork(lastFmArtworkUrl)
     }
 
-    // DTOs for Last.fm API
     private data class TopArtistsResponse(@SerializedName("topartists") val topartists: TopArtistsBody?)
     private data class TopArtistsBody(@SerializedName("artist") val artist: List<ArtistEntry>?)
     private data class ArtistEntry(
@@ -78,7 +76,7 @@ object LastFmRecommendationsEngine {
     )
 
     private fun List<Map<String, String>>?.extractLastFmImage(): String? {
-        return this?.lastOrNull()?.get("#text")?.takeIf { it.isNotBlank() }
+        return LastNotifApiClient.cleanLastFmArtwork(this?.lastOrNull()?.get("#text"))
     }
 
     private fun normalizeTitle(t: String): String {
@@ -118,13 +116,11 @@ object LastFmRecommendationsEngine {
             val userTopTracksPool = fetchUserTopTracks(username, period = randomPeriod, limit = 30)
 
             val candidates = mutableListOf<RecCandidate>()
-
             val userTopTrackNames = userTopTracksPool
             val userTopArtistNames = topArtistsPool.map { it.name.lowercase().trim() }.toSet()
 
             when (category) {
                 RecCategory.ALL -> {
-                    // 1. Tracks similar to user's top tracks ("Similar to <Song>")
                     val sampledTracks = if (page == 1) userTopTracksPool.shuffled().take(6)
                     else userTopTracksPool.drop((page - 1) * 3).take(3).ifEmpty { userTopTracksPool.shuffled().take(3) }
 
@@ -142,7 +138,6 @@ object LastFmRecommendationsEngine {
                         }
                     }
 
-                    // 2. Notable tracks from user's top artists ("From the same artist")
                     val sampledArtists = if (page == 1) topArtistsPool.shuffled().take(4)
                     else topArtistsPool.drop((page - 1) * 2).take(2).ifEmpty { topArtistsPool.shuffled().take(2) }
 
@@ -152,13 +147,12 @@ object LastFmRecommendationsEngine {
                         for (t in topTracks.shuffled()) {
                             val tArtist = t.artist?.name ?: artist.name
                             if (userTopTrackNames.any { isSameTrack(t.name, tArtist, it.name, it.artist?.name ?: "") }) continue
-                            candidates.add(RecCandidate("From the same artist (${artist.name})", tArtist, t.name, t.image.extractLastFmImage()))
+                            candidates.add(RecCandidate("Same artist", tArtist, t.name, t.image.extractLastFmImage()))
                             added++
                             if (added >= 2) break
                         }
                     }
 
-                    // 3. Similar artist highlights ("Because you listen to <Artist>")
                     for (artist in sampledArtists.take(2)) {
                         val simArtists = fetchSimilarArtists(artist.name, limit = 6)
                         for (sim in simArtists.shuffled().take(2)) {
@@ -184,7 +178,7 @@ object LastFmRecommendationsEngine {
                         for (t in topTracks.shuffled()) {
                             val tArtist = t.artist?.name ?: artist.name
                             if (userTopTrackNames.any { isSameTrack(t.name, tArtist, it.name, it.artist?.name ?: "") }) continue
-                            candidates.add(RecCandidate("From the same artist (${artist.name})", tArtist, t.name, t.image.extractLastFmImage()))
+                            candidates.add(RecCandidate("Same artist", tArtist, t.name, t.image.extractLastFmImage()))
                             added++
                             if (added >= 2) break
                         }
@@ -229,7 +223,7 @@ object LastFmRecommendationsEngine {
                 }.awaitAll()
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Error fetching recommendations for $username (cat=$category, page=$page)", e)
+            System.err.println("[LastFmRecsEngine] Error fetching recommendations for $username: ${e.message}")
             emptyList()
         }
     }
@@ -237,7 +231,7 @@ object LastFmRecommendationsEngine {
     private fun fetchTopArtists(user: String, period: String = "1month", page: Int = 1, limit: Int = 30): List<ArtistEntry> {
         return try {
             val url = "https://ws.audioscrobbler.com/2.0/?method=user.getTopArtists&user=${URLEncoder.encode(user, "UTF-8")}&api_key=$API_KEY&format=json&page=$page&limit=$limit&period=$period"
-            val req = Request.Builder().url(url).build()
+            val req = Request.Builder().url(url).header("User-Agent", MaruAudioEndpoints.BROWSER_USER_AGENT).build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return emptyList()
                 val body = resp.body?.string() ?: return emptyList()
@@ -249,7 +243,7 @@ object LastFmRecommendationsEngine {
     private fun fetchUserTopTracks(user: String, period: String = "1month", page: Int = 1, limit: Int = 30): List<TrackEntry> {
         return try {
             val url = "https://ws.audioscrobbler.com/2.0/?method=user.getTopTracks&user=${URLEncoder.encode(user, "UTF-8")}&api_key=$API_KEY&format=json&page=$page&limit=$limit&period=$period"
-            val req = Request.Builder().url(url).build()
+            val req = Request.Builder().url(url).header("User-Agent", MaruAudioEndpoints.BROWSER_USER_AGENT).build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return emptyList()
                 val body = resp.body?.string() ?: return emptyList()
@@ -261,7 +255,7 @@ object LastFmRecommendationsEngine {
     private fun fetchSimilarTracks(artist: String, track: String, limit: Int = 5): List<TrackEntry> {
         return try {
             val url = "https://ws.audioscrobbler.com/2.0/?method=track.getSimilar&artist=${URLEncoder.encode(artist, "UTF-8")}&track=${URLEncoder.encode(track, "UTF-8")}&api_key=$API_KEY&format=json&limit=$limit"
-            val req = Request.Builder().url(url).build()
+            val req = Request.Builder().url(url).header("User-Agent", MaruAudioEndpoints.BROWSER_USER_AGENT).build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return emptyList()
                 val body = resp.body?.string() ?: return emptyList()
@@ -273,7 +267,7 @@ object LastFmRecommendationsEngine {
     private fun fetchSimilarArtists(artist: String, limit: Int = 5): List<ArtistEntry> {
         return try {
             val url = "https://ws.audioscrobbler.com/2.0/?method=artist.getSimilar&artist=${URLEncoder.encode(artist, "UTF-8")}&api_key=$API_KEY&format=json&limit=$limit"
-            val req = Request.Builder().url(url).build()
+            val req = Request.Builder().url(url).header("User-Agent", MaruAudioEndpoints.BROWSER_USER_AGENT).build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return emptyList()
                 val body = resp.body?.string() ?: return emptyList()
@@ -285,7 +279,7 @@ object LastFmRecommendationsEngine {
     private fun fetchArtistTopTracks(artist: String, limit: Int = 5): List<TrackEntry> {
         return try {
             val url = "https://ws.audioscrobbler.com/2.0/?method=artist.getTopTracks&artist=${URLEncoder.encode(artist, "UTF-8")}&api_key=$API_KEY&format=json&limit=$limit"
-            val req = Request.Builder().url(url).build()
+            val req = Request.Builder().url(url).header("User-Agent", MaruAudioEndpoints.BROWSER_USER_AGENT).build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return emptyList()
                 val body = resp.body?.string() ?: return emptyList()

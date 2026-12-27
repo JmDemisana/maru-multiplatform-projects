@@ -7,25 +7,20 @@ import android.os.Build
 import android.util.Log
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
 import java.io.FileWriter
 
 class LastNotifPollerService : LifecycleService() {
-
-    data class ActiveTrackState(
-        val title: String = "",
-        val artist: String = "",
-        val album: String = "",
-        val isPlaying: Boolean = false,
-        val pollingMethod: String = "Idle",
-        val timestamp: Long = System.currentTimeMillis()
-    )
 
     companion object {
         const val TAG = "LastNotifPoller"
@@ -41,7 +36,6 @@ class LastNotifPollerService : LifecycleService() {
 
         fun start(ctx: Context) {
             try {
-                Log.d(TAG, "Starting service")
                 val i = Intent(ctx, LastNotifPollerService::class.java).apply { action = ACTION_START }
                 ctx.startForegroundService(i)
             } catch (e: Exception) {
@@ -51,7 +45,6 @@ class LastNotifPollerService : LifecycleService() {
 
         fun stop(ctx: Context) {
             try {
-                Log.d(TAG, "Stopping service")
                 val i = Intent(ctx, LastNotifPollerService::class.java).apply { action = ACTION_STOP }
                 ctx.stopService(i)
             } catch (e: Exception) {
@@ -64,16 +57,16 @@ class LastNotifPollerService : LifecycleService() {
     private lateinit var notifMgr: LastNotifNotificationManager
     private var pollJob: Job? = null
 
-    // Scrobble state
     private var currentScrobbleTrack: LastNotifMediaMonitor.TrackInfo? = null
     private var scrobbleStartTime = 0L
     private var scrobbleSubmitted = false
-
     private var lastWrittenState: JSONObject? = null
 
     override fun onCreate() {
         super.onCreate()
         sRunning = true
+        MaruAudioDiskCache.init(cacheDir)
+        LastFmScrobbler.initQueueStorage(filesDir)
         prefs = LastNotifPrefs(this)
         notifMgr = LastNotifNotificationManager(this)
         lifecycleScope.launch { prefs.setServiceRunning(true) }
@@ -82,8 +75,6 @@ class LastNotifPollerService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         val action = intent?.action
-        Log.i(TAG, "Service onStartCommand action=$action")
-
         if (ACTION_STOP == action) {
             stopSelf()
             return START_NOT_STICKY
@@ -107,7 +98,6 @@ class LastNotifPollerService : LifecycleService() {
 
         startPolling()
         LastNotifPollerAlarmScheduler.schedule(this)
-
         return START_STICKY
     }
 
@@ -152,43 +142,50 @@ class LastNotifPollerService : LifecycleService() {
 
         var displayTrack: PolledTrack? = null
 
-        // 1. LOCAL PILLAR
-        if (localEnabled && localTrack != null) {
-            if (localTrack.isPlaying) {
-                displayTrack = PolledTrack(localTrack.title, localTrack.artist, localTrack.album, isPlaying = true, "Local")
-            }
+        if (localEnabled && localTrack != null && localTrack.isPlaying) {
+            displayTrack = PolledTrack(
+                localTrack.title,
+                localTrack.artist,
+                localTrack.album,
+                isPlaying = true,
+                pollingMethod = "Local",
+                durationMs = localTrack.duration,
+                positionMs = localTrack.position
+            )
         }
 
-        // 2. RECEIVER PILLAR (If local isn't currently playing)
         if (receiverEnabled && receiverUser.isNotEmpty() && (displayTrack == null || !displayTrack.isPlaying)) {
             val np = LastNotifApiClient.getNowPlaying(receiverUser)
             if (np != null && np.isPlaying) {
-                displayTrack = PolledTrack(np.title, np.artist, np.album, isPlaying = true, "Receiver")
+                displayTrack = PolledTrack(np.title, np.artist, np.album, isPlaying = true, pollingMethod = "Receiver")
             }
         }
 
-        // Fallback: If no playing track was found, but local track exists (paused), show it
         if (displayTrack == null && localEnabled && localTrack != null) {
-            displayTrack = PolledTrack(localTrack.title, localTrack.artist, localTrack.album, isPlaying = false, "Local")
+            displayTrack = PolledTrack(localTrack.title, localTrack.artist, localTrack.album, isPlaying = false, pollingMethod = "Local")
         }
 
-        // 3. SCROBBLE PILLAR (Runs in background if enabled and active)
         if (scrobbleEnabled && sessionKey.isNotEmpty() && scrobbleTrack != null && scrobbleTrack.isPlaying) {
             handleScrobbling(scrobbleTrack, sessionKey, scrobblePercent)
+        } else if (scrobbleEnabled && sessionKey.isNotEmpty() && LastFmScrobbler.pendingCount() > 0) {
+            LastFmScrobbler.flushPendingScrobbles(sessionKey)
         }
 
-        // --- Handle Notifications & Live Track for Display Track ---
         if (displayTrack != null) {
             val trackKey = displayTrack.trackKey()
             handleTrackChange(displayTrack, trackKey)
             handleIntervalAlert(displayTrack)
-
             writeActiveTrack(
-                displayTrack.title, displayTrack.artist, displayTrack.album,
-                displayTrack.isPlaying, displayTrack.pollingMethod
+                displayTrack.title,
+                displayTrack.artist,
+                displayTrack.album,
+                displayTrack.isPlaying,
+                displayTrack.pollingMethod,
+                displayTrack.durationMs,
+                displayTrack.positionMs
             )
         } else {
-            writeActiveTrack("", "", "", false, "Idle")
+            writeActiveTrack("", "", "", false, "Idle", 0L, 0L)
         }
     }
 
@@ -197,7 +194,9 @@ class LastNotifPollerService : LifecycleService() {
         val artist: String,
         val album: String,
         val isPlaying: Boolean,
-        val pollingMethod: String
+        val pollingMethod: String,
+        val durationMs: Long = 0L,
+        val positionMs: Long = 0L
     ) {
         fun trackKey() = "$artist - $title"
     }
@@ -207,10 +206,11 @@ class LastNotifPollerService : LifecycleService() {
         val notifyOnChange = prefs.notifySongUpdate.first()
         if (pt.isPlaying && trackKey != lastKey) {
             prefs.setLastTrackKey(trackKey)
-
             if (notifyOnChange) {
                 notifMgr.postSongAlert(
-                    pt.title, pt.artist, pt.album,
+                    pt.title,
+                    pt.artist,
+                    pt.album,
                     prefs.notifMainFormat.first(),
                     prefs.notifSubFormat.first(),
                     pt.pollingMethod
@@ -224,11 +224,12 @@ class LastNotifPollerService : LifecycleService() {
             val now = System.currentTimeMillis()
             val lastFired = prefs.lastIntervalAt.first()
             val intervalMs = prefs.intervalMinutes.first() * 60_000L
-
             if (now - lastFired >= intervalMs) {
                 prefs.setLastIntervalAt(now)
                 notifMgr.postSongAlert(
-                    pt.title, pt.artist, pt.album,
+                    pt.title,
+                    pt.artist,
+                    pt.album,
                     prefs.notifMainFormat.first(),
                     prefs.notifSubFormat.first(),
                     pt.pollingMethod
@@ -242,7 +243,7 @@ class LastNotifPollerService : LifecycleService() {
         if (current == null || pt.trackKey() != current.trackKey()) {
             if (current != null && !scrobbleSubmitted) {
                 val playedTime = System.currentTimeMillis() - scrobbleStartTime
-                val targetMs = if (current.duration > 0) (current.duration * (percentage / 100.0)).toLong() else 30_000L
+                val targetMs = if (current.duration > 0) (current.duration * (percentage / 100.0)).toLong().coerceAtMost(240_000L) else 30_000L
                 if (playedTime >= targetMs) {
                     LastFmScrobbler.scrobble(current.artist, current.title, current.album, scrobbleStartTime / 1000, sessionKey)
                 }
@@ -252,14 +253,13 @@ class LastNotifPollerService : LifecycleService() {
             scrobbleSubmitted = false
             LastFmScrobbler.updateNowPlaying(pt.artist, pt.title, pt.album, sessionKey)
         } else {
-            // Update duration if it became available after initial playback start
             if (current.duration <= 0 && pt.duration > 0) {
                 currentScrobbleTrack = pt
             }
             if (!scrobbleSubmitted) {
                 val playedTime = System.currentTimeMillis() - scrobbleStartTime
                 val duration = if (pt.duration > 0) pt.duration else current.duration
-                val targetMs = if (duration > 0) (duration * (percentage / 100.0)).toLong() else 30_000L
+                val targetMs = if (duration > 0) (duration * (percentage / 100.0)).toLong().coerceAtMost(240_000L) else 30_000L
                 if (playedTime >= targetMs) {
                     LastFmScrobbler.scrobble(pt.artist, pt.title, pt.album, scrobbleStartTime / 1000, sessionKey)
                     scrobbleSubmitted = true
@@ -268,10 +268,18 @@ class LastNotifPollerService : LifecycleService() {
         }
     }
 
-    private fun writeActiveTrack(title: String, artist: String, album: String, isPlaying: Boolean, pollingMethod: String) {
+    private fun writeActiveTrack(
+        title: String,
+        artist: String,
+        album: String,
+        isPlaying: Boolean,
+        pollingMethod: String,
+        durationMs: Long = 0L,
+        positionMs: Long = 0L
+    ) {
         val now = System.currentTimeMillis()
         _liveTrack.value = if (title.isNotEmpty() || artist.isNotEmpty()) {
-            ActiveTrackState(title, artist, album, isPlaying, pollingMethod, now)
+            ActiveTrackState(title, artist, album, isPlaying, pollingMethod, now, durationMs, positionMs)
         } else null
 
         val state = JSONObject().apply {
@@ -281,12 +289,13 @@ class LastNotifPollerService : LifecycleService() {
             put("isPlaying", isPlaying)
             put("pollingMethod", pollingMethod)
             put("timestamp", now)
+            put("durationMs", durationMs)
+            put("positionMs", positionMs)
         }
         if (lastWrittenState?.toString() == state.toString()) return
         lastWrittenState = state
         lifecycleScope.launch(Dispatchers.IO) {
-            try { FileWriter(File(cacheDir, "active_track.json")).use { it.write(state.toString()) } }
-            catch (e: Exception) { Log.e(TAG, "Error writing state", e) }
+            runCatching { FileWriter(File(cacheDir, "active_track.json")).use { it.write(state.toString()) } }
         }
     }
 }

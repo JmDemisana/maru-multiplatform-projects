@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">MAudio</string>
+    <string name="app_name">Maru Audio</string>
     <string name="notif_channel_alerts">Song Alerts</string>
-    <string name="notif_channel_keepalive">MAudio Active</string>
+    <string name="notif_channel_keepalive">Maru Audio Active</string>
     <string name="notif_channel_alerts_desc">Now-playing track and lyric updates</string>
     <string name="notif_channel_keepalive_desc">Background service indicator</string>
-    <string name="notif_keepalive_title">MAudio is running</string>
+    <string name="notif_keepalive_title">Maru Audio is running</string>
     <string name="notif_keepalive_text">Watching for audio and scrobble updates</string>
 
     <string name="settings_title">Settings</string>

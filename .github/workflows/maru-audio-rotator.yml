@@ -1,0 +1,160 @@
+name: Maru Audio Rotator
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/lastnotif/**"
+      - "MARU_AUDIO_RELEASE"
+      - "build-logic/**"
+      - "gradle/**"
+      - "build.gradle.kts"
+      - "gradle.properties"
+      - "gradlew"
+      - "settings.gradle.kts"
+      - ".github/workflows/maru-audio-rotator.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: maru-audio-rotator
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Check the rolling tag
+        run: |
+          if git show-ref --verify --quiet refs/tags/maru-audio-rotator &&
+             ! git merge-base --is-ancestor refs/tags/maru-audio-rotator HEAD; then
+            echo "::error::This run is older than the published Rotator. Run the workflow from main."
+            exit 1
+          fi
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: gradle
+
+      - name: Prepare Android SDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || find "$SDK" -name sdkmanager -type f -print -quit)"
+          yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK" "platforms;android-36" "build-tools;36.1.0" > /dev/null
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+      - name: Resolve Rotator version
+        run: |
+          set -euo pipefail
+          CUR_REL=$(tr -d '[:space:]' < MARU_AUDIO_RELEASE 2>/dev/null || echo "3")
+          NEXT_REL=$((10#$CUR_REL))
+          PREV_VER=$(curl -sSL --fail "https://github.com/$GITHUB_REPOSITORY/releases/download/maru-audio-rotator/update.json" 2>/dev/null | jq -r '.versionName // ""' || true)
+          SEQ=1
+          if [[ "$PREV_VER" =~ ^${NEXT_REL}-rotator\.([0-9]+)$ ]]; then
+            SEQ=$((10#${BASH_REMATCH[1]} + 1))
+          fi
+          SEQ_PAD=$(printf '%02d' "$SEQ")
+          VERSION_NAME="${NEXT_REL}-rotator.${SEQ_PAD}"
+          ROTATOR_LABEL="Rotator ${NEXT_REL}-${SEQ_PAD}"
+          VERSION_CODE=$((NEXT_REL * 1000))
+          echo "MARU_AUDIO_VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "MARU_AUDIO_VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+          echo "ROTATOR_LABEL=$ROTATOR_LABEL" >> "$GITHUB_ENV"
+          echo "Building Maru Audio $ROTATOR_LABEL (versionName=$VERSION_NAME, code=$VERSION_CODE)"
+
+      - name: Prepare signing key
+        env:
+          LASTNOTIF_KEYSTORE_B64: ${{ secrets.LASTNOTIF_KEYSTORE_B64 }}
+          LASTNOTIF_KEYSTORE_PASSWORD: ${{ secrets.LASTNOTIF_KEYSTORE_PASSWORD }}
+          LASTNOTIF_KEY_ALIAS: ${{ secrets.LASTNOTIF_KEY_ALIAS }}
+          LASTNOTIF_KEY_PASSWORD: ${{ secrets.LASTNOTIF_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${LASTNOTIF_KEYSTORE_B64:-}" ]; then
+            echo "::error::Missing LASTNOTIF_KEYSTORE_B64 repository secret."
+            exit 1
+          fi
+          mkdir -p apps/lastnotif/keystore
+          printf '%s' "$LASTNOTIF_KEYSTORE_B64" | base64 --decode > apps/lastnotif/keystore/release.keystore
+          {
+            printf 'storeFile=keystore/release.keystore\n'
+            printf 'storePassword=%s\n' "$LASTNOTIF_KEYSTORE_PASSWORD"
+            printf 'keyAlias=%s\n' "$LASTNOTIF_KEY_ALIAS"
+            printf 'keyPassword=%s\n' "$LASTNOTIF_KEY_PASSWORD"
+          } > apps/lastnotif/keystore.properties
+
+      - name: Test and build Maru Audio Rotator APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :apps:lastnotif:testDebugUnitTest :apps:lastnotif:assembleRelease --console=plain
+
+      - name: Verify and stage APK
+        run: |
+          APK=$(find apps/lastnotif/build/outputs/apk/release -name '*.apk' -print -quit)
+          test -f "$APK"
+          "$ANDROID_HOME/build-tools/36.1.0/apksigner" verify --print-certs "$APK"
+          mkdir -p out
+          cp "$APK" out/maru-audio-rotator.apk
+          (cd out && sha256sum maru-audio-rotator.apk > SHA256SUMS.txt)
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          apk = Path('out/maru-audio-rotator.apk')
+          digest = Path('out/SHA256SUMS.txt').read_text().split()[0]
+          Path('out/update.json').write_text(json.dumps({
+              'versionName': os.environ['MARU_AUDIO_VERSION_NAME'],
+              'displayLabel': os.environ['ROTATOR_LABEL'],
+              'versionCode': int(os.environ['MARU_AUDIO_VERSION_CODE']),
+              'sha256': digest,
+              'apkSize': apk.stat().st_size,
+          }) + '\n')
+          PY
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: maru-audio-rotator-${{ env.MARU_AUDIO_VERSION_NAME }}
+          path: out/*
+          if-no-files-found: error
+
+      - name: Update rolling Rotator prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: maru-audio-rotator
+          target_commitish: ${{ github.sha }}
+          name: Maru Audio Rotator (${{ env.ROTATOR_LABEL }})
+          draft: false
+          prerelease: true
+          make_latest: "false"
+          fail_on_unmatched_files: true
+          files: |
+            out/maru-audio-rotator.apk
+            out/SHA256SUMS.txt
+            out/update.json
+          body: |
+            Rolling development build for **Maru Audio** Android (**${{ env.ROTATOR_LABEL }}**, `${{ env.MARU_AUDIO_VERSION_NAME }}`).
+
+            [GitHub Actions run ${{ github.run_id }}](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}) built and tested commit `${{ github.sha }}`.
+
+            [Latest stable build](https://github.com/${{ github.repository }}/releases/tag/maru-audio-latest)
+
+      - name: Point rolling tag at published commit
+        run: git push origin "+HEAD:refs/tags/maru-audio-rotator"

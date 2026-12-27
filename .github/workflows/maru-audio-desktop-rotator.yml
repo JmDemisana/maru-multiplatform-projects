@@ -1,0 +1,174 @@
+name: Maru Audio Desktop Rotator
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/maru-audio-desktop/**"
+      - "apps/lastnotif/src/main/java/io/maru/lastnotif/MaruAudioVersion.kt"
+      - "apps/lastnotif/src/main/java/io/maru/lastnotif/MaruAudioDiskCache.kt"
+      - "apps/lastnotif/src/main/java/io/maru/lastnotif/MaruAudioPlatform.kt"
+      - "apps/lastnotif/src/main/java/io/maru/lastnotif/MaruAudioTheme.kt"
+      - "apps/lastnotif/src/main/java/io/maru/lastnotif/LastFmScrobbler.kt"
+      - "apps/lastnotif/src/main/java/io/maru/lastnotif/LastNotifApiClient.kt"
+      - "apps/lastnotif/src/main/java/io/maru/lastnotif/ItunesClient.kt"
+      - "apps/lastnotif/src/main/java/io/maru/lastnotif/LastFmRecommendationsEngine.kt"
+      - "apps/lastnotif/src/main/java/io/maru/lastnotif/MaruAudioUiComponents.kt"
+      - "apps/lastnotif/src/main/java/io/maru/lastnotif/DiscoveryAndSearchScreens.kt"
+      - "apps/lastnotif/src/main/java/io/maru/lastnotif/ProfileScreen.kt"
+      - "apps/lastnotif/src/main/java/io/maru/lastnotif/NamiRecScreen.kt"
+      - "apps/lastnotif/src/main/java/io/maru/lastnotif/ControlAndSettingsScreens.kt"
+      - "apps/lastnotif/src/main/java/io/maru/lastnotif/MaruAudioApp.kt"
+      - "MARU_AUDIO_RELEASE"
+      - "settings.gradle.kts"
+      - "build.gradle.kts"
+      - ".github/workflows/maru-audio-desktop-rotator.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: maru-audio-desktop-rotator
+  cancel-in-progress: false
+
+jobs:
+  windows-rotator:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Check the rolling tag
+        shell: bash
+        run: |
+          if git show-ref --verify --quiet refs/tags/maru-audio-desktop-rotator &&
+             ! git merge-base --is-ancestor refs/tags/maru-audio-desktop-rotator HEAD; then
+            echo "::error::This run is older than the published Rotator. Run the workflow from main."
+            exit 1
+          fi
+
+      - name: Set up MSVC for native SMTC helper
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile native Windows SMTC helper (maudio-smtc.exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $destDir = "apps\maru-audio-desktop\resources\windows"
+          New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+          $outExe = Join-Path $destDir "maudio-smtc.exe"
+          cl /nologo /std:c++20 /EHsc /O2 /MT /utf-8 /DNDEBUG "apps\maru-audio-desktop\native\maudio_smtc.cpp" /Fe:"$outExe" /link windowsapp.lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item $outExe | Select-Object Name, Length
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Resolve Desktop Rotator version
+        shell: pwsh
+        run: |
+          $curRel = if (Test-Path "MARU_AUDIO_RELEASE") { [int](Get-Content "MARU_AUDIO_RELEASE" -Raw).Trim() } else { 3 }
+          $nextRel = $curRel
+          $seq = 1
+          try {
+            $prevJson = Invoke-RestMethod -Uri "https://github.com/$env:GITHUB_REPOSITORY/releases/download/maru-audio-desktop-rotator/update.json" -TimeoutSec 10
+            $prevVer = [string]$prevJson.version
+            if ($prevVer -match "^$nextRel-rotator\.([0-9]+)$") {
+              $seq = [int]$Matches[1] + 1
+            }
+          } catch {}
+          $seqPad = "{0:D2}" -f $seq
+          $rotatorVer = "$nextRel-rotator.$seqPad"
+          $rotatorLabel = "Rotator $nextRel-$seqPad"
+          $verCode = $nextRel * 1000
+          "MARU_AUDIO_DESKTOP_VERSION=$rotatorVer" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "MARU_AUDIO_DESKTOP_VERSION_CODE=$verCode" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "ROTATOR_LABEL=$rotatorLabel" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "NEXT_RELEASE_NUM=$nextRel" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Output "Building Maru Audio Desktop $rotatorLabel (version=$rotatorVer, code=$verCode)"
+
+      - name: Run Desktop unit tests and build Windows distributable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\gradlew.bat :apps:maru-audio-desktop:test :apps:maru-audio-desktop:createDistributable --console=plain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build NSIS Windows installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          $distDir = (Resolve-Path "apps\maru-audio-desktop\build\compose\binaries\main\app\Maru Audio").Path
+          if (-not (Test-Path (Join-Path $distDir "Maru Audio.exe"))) {
+            throw "Maru Audio.exe missing in $distDir"
+          }
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          $outExe = (Resolve-Path "out").Path + "\MaruAudio-rotator-x64-setup.exe"
+          & $makensis "/DAPP_VERSION=$env:ROTATOR_LABEL" "/DDIST_DIR=$distDir" "/DOUT_FILE=$outExe" "apps\maru-audio-desktop\installer\maru-audio.nsi"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $exeHash = (Get-FileHash $outExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$exeHash  MaruAudio-rotator-x64-setup.exe" | Set-Content -Path "out\SHA256SUMS.txt" -Encoding utf8
+          $meta = [ordered]@{
+            version = $env:MARU_AUDIO_DESKTOP_VERSION
+            displayLabel = $env:ROTATOR_LABEL
+            targetRelease = [int]$env:NEXT_RELEASE_NUM
+            versionCode = [int]$env:MARU_AUDIO_DESKTOP_VERSION_CODE
+            commit = $env:GITHUB_SHA
+            sha256 = $exeHash
+            exeSize = (Get-Item $outExe).Length
+          }
+          $meta | ConvertTo-Json -Depth 4 | Set-Content -Path "out\update.json" -Encoding utf8
+          Get-ChildItem out | Select-Object Name, Length
+
+      - name: Upload Rotator artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: maru-audio-desktop-rotator-${{ env.MARU_AUDIO_DESKTOP_VERSION }}
+          path: out/*
+          if-no-files-found: error
+
+      - name: Publish rolling Rotator prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: maru-audio-desktop-rotator
+          target_commitish: ${{ github.sha }}
+          name: Maru Audio Desktop Rotator (${{ env.ROTATOR_LABEL }})
+          draft: false
+          prerelease: true
+          make_latest: "false"
+          fail_on_unmatched_files: true
+          files: |
+            out/MaruAudio-rotator-x64-setup.exe
+            out/SHA256SUMS.txt
+            out/update.json
+          body: |
+            Rolling Kotlin Multiplatform Desktop build for **Maru Audio** (**${{ env.ROTATOR_LABEL }}**, `${{ env.MARU_AUDIO_DESKTOP_VERSION }}`).
+
+            Includes native Windows SMTC helper, Cider 4 RPC, System Tray scrobbler, and native Compose NamiRec PNG export.
+
+            [GitHub Actions run ${{ github.run_id }}](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}) built and tested commit `${{ github.sha }}`.
+
+      - name: Point rolling tag at published commit
+        shell: bash
+        run: git push origin "+HEAD:refs/tags/maru-audio-desktop-rotator"
