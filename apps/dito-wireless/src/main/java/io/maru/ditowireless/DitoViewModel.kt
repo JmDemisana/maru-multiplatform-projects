@@ -10,6 +10,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 enum class DitoView(val label: String) {
     DEVICES("Devices"),
@@ -62,27 +64,39 @@ data class DitoUiState(
     val password: String = "",
     val rememberCredentials: Boolean = false,
     val connected: Boolean = false,
+    val reachable: Boolean = false,
     val busy: Boolean = false,
     val scanningNames: Boolean = false,
     val rebooting: Boolean = false,
     val statusText: String = "Offline",
     val errorText: String? = null,
     val toastText: String? = null,
+    val toastIsError: Boolean = false,
     val dashboard: DashboardData? = null,
     val renameTarget: ResolvedDevice? = null,
     val confirmPrompt: ConfirmPrompt? = null,
     val localIp: String = "",
 )
 
+private fun pickRicherCategory(primary: String?, secondary: String?, fallback: String?): String {
+    for (c in listOf(primary, secondary, fallback)) {
+        if (!c.isNullOrBlank() && c != "device") return c
+    }
+    return "device"
+}
+
 class DitoViewModel(application: Application) : AndroidViewModel(application) {
     private val store = ConfigStore(application)
     private val initialConfig = store.load()
     private val client = DitoClient(initialConfig.routerUrl)
+    private val stateMutex = Mutex()
 
     private var config: DitoConfig = initialConfig
     private val lanCache = mutableMapOf<String, DiscoveredDeviceInfo>()
     private var autoJob: Job? = null
     private var toastJob: Job? = null
+    private var refreshingBackground = false
+    private var refreshFailCount = 0
 
     private val _ui = MutableStateFlow(
         DitoUiState(
@@ -90,7 +104,7 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
             username = initialConfig.username,
             password = initialConfig.password,
             rememberCredentials = initialConfig.rememberCredentials,
-            localIp = detectLocalIp(),
+            localIp = detectLocalIp(initialConfig.routerUrl),
         )
     )
     val ui: StateFlow<DitoUiState> = _ui.asStateFlow()
@@ -136,7 +150,7 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun dismissToast() {
-        _ui.update { it.copy(toastText = null) }
+        _ui.update { it.copy(toastText = null, toastIsError = false) }
     }
 
     fun openRenameDialog(device: ResolvedDevice) {
@@ -163,7 +177,7 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
         pass: String = _ui.value.password,
         remember: Boolean = _ui.value.rememberCredentials,
     ) {
-        val cleanUrl = url.trim().trimEnd('/').ifEmpty { "http://192.168.8.1" }
+        val cleanUrl = normalizeRouterUrl(url)
         val cleanUser = user.trim()
         val cleanPass = pass.trim()
 
@@ -187,25 +201,29 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
             }
             try {
                 val router = client.login(cleanUrl, cleanUser, cleanPass)
-                config = config.copy(
-                    routerUrl = cleanUrl,
-                    username = cleanUser,
-                    password = if (remember) cleanPass else "",
-                    rememberCredentials = remember,
-                )
-                store.save(config)
+                stateMutex.withLock {
+                    config = config.copy(
+                        routerUrl = cleanUrl,
+                        username = cleanUser,
+                        password = if (remember) cleanPass else "",
+                        rememberCredentials = remember,
+                    )
+                    store.save(config)
+                }
                 val dashboard = buildDashboard(router, runDiscovery = true)
+                refreshFailCount = 0
                 _ui.update {
                     it.copy(
                         routerUrl = cleanUrl,
                         username = cleanUser,
                         connected = true,
+                        reachable = true,
                         busy = false,
                         view = DitoView.DEVICES,
                         dashboard = dashboard,
                         statusText = "Connected",
                         errorText = null,
-                        localIp = detectLocalIp(),
+                        localIp = detectLocalIp(cleanUrl),
                     )
                 }
                 showToast("Connected")
@@ -214,8 +232,9 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         busy = false,
                         connected = false,
+                        reachable = false,
                         view = DitoView.LOGIN,
-                        statusText = "Disconnected",
+                        statusText = "Login Failed",
                         errorText = e.message ?: "Failed to connect to DITO router",
                     )
                 }
@@ -225,27 +244,33 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refresh(manual: Boolean = false, rescanNames: Boolean = false) {
         val current = _ui.value
-        if (!current.connected || current.busy || current.rebooting) return
+        if (!current.connected || current.busy || current.rebooting || refreshingBackground) return
 
         viewModelScope.launch {
-            _ui.update {
-                it.copy(
-                    busy = manual || rescanNames,
-                    scanningNames = rescanNames,
-                    statusText = if (rescanNames) "Scanning LAN..." else "Refreshing...",
-                )
+            if (manual || rescanNames) {
+                _ui.update {
+                    it.copy(
+                        busy = true,
+                        scanningNames = rescanNames,
+                        statusText = if (rescanNames) "Scanning LAN..." else "Refreshing...",
+                    )
+                }
+            } else {
+                refreshingBackground = true
             }
             try {
                 val router = client.getState()
                 val dashboard = buildDashboard(router, runDiscovery = rescanNames)
+                refreshFailCount = 0
                 _ui.update {
                     it.copy(
                         busy = false,
                         scanningNames = false,
+                        reachable = true,
                         dashboard = dashboard,
                         statusText = "Connected",
                         errorText = null,
-                        localIp = detectLocalIp(),
+                        localIp = detectLocalIp(router.routerUrl),
                     )
                 }
                 if (rescanNames) {
@@ -254,16 +279,21 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
                     showToast("Refreshed")
                 }
             } catch (e: Exception) {
+                refreshFailCount += 1
+                val offlineNow = manual || rescanNames || refreshFailCount >= 2
                 _ui.update {
                     it.copy(
                         busy = false,
                         scanningNames = false,
-                        statusText = "Refresh failed",
+                        reachable = if (offlineNow) false else it.reachable,
+                        statusText = if (offlineNow) "Offline" else it.statusText,
                     )
                 }
                 if (manual || rescanNames) {
-                    showToast(e.message ?: "Refresh failed")
+                    showToast(e.message ?: "Refresh failed", isError = true)
                 }
+            } finally {
+                refreshingBackground = false
             }
         }
     }
@@ -273,22 +303,22 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
             _ui.update {
                 it.copy(
                     confirmPrompt = ConfirmPrompt(
-                    eyebrow = "SELF LOCKOUT",
-                    title = "Block this phone?",
-                    message = "This will disconnect your phone from WiFi immediately.",
-                    confirmLabel = "Block",
-                    onConfirm = { applyWifiChanges(listOf(device.mac to true), "WiFi blocked") },
+                        eyebrow = "SELF LOCKOUT",
+                        title = "Block this phone?",
+                        message = "This will disconnect your phone from WiFi immediately.",
+                        confirmLabel = "Block",
+                        onConfirm = { applyWifiChanges(listOf(device.mac to true), "WiFi blocked") },
+                    )
                 )
-            )
+            }
+            return
         }
-        return
-    }
-    val msg = if (block) "WiFi blocked" else "WiFi allowed"
-    applyWifiChanges(listOf(device.mac to block), msg)
+        val msg = if (block) "WiFi blocked" else "WiFi allowed"
+        applyWifiChanges(listOf(device.mac to block), msg)
     }
 
     fun toggleInternet(device: ResolvedDevice, block: Boolean) {
-        val host = device.rawHostname.ifBlank { device.displayName }
+        val host = device.customName.ifBlank { device.displayName }.ifBlank { device.rawHostname }
         if (block && device.isSelf) {
             _ui.update {
                 it.copy(
@@ -323,58 +353,75 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleAllCamerasNet(block: Boolean) {
         val cameras = _ui.value.dashboard?.devices?.filter { it.category == "camera" }.orEmpty()
         if (cameras.isEmpty()) return
-        val changes = cameras.map { Triple(it.mac, it.rawHostname.ifBlank { it.displayName }, block) }
+        val changes = cameras.map {
+            val host = it.customName.ifBlank { it.displayName }.ifBlank { it.rawHostname }
+            Triple(it.mac, host, block)
+        }
         val msg = if (block) "Cameras net blocked" else "Cameras net allowed"
         applyInternetChanges(changes, msg)
     }
 
-    fun addManualWifi(rawMac: String, onSuccess: () -> Unit = {}) {
+    fun addManualWifi(rawMac: String, rawLabel: String = "", onSuccess: () -> Unit = {}) {
         val mac = try {
             normalizeMac(rawMac)
         } catch (e: Exception) {
-            showToast(e.message ?: "Invalid MAC address")
+            showToast(e.message ?: "Invalid MAC address", isError = true)
             return
         }
-        applyWifiChanges(listOf(mac to true), "WiFi blocked", onSuccess)
+        val label = rawLabel.trim()
+        applyWifiChanges(
+            changes = listOf(mac to true),
+            successMessage = "WiFi blocked",
+            labelToSave = if (label.isNotEmpty() && !isPlaceholderName(label, mac)) mac to label else null,
+            onSuccess = onSuccess,
+        )
     }
 
     fun addManualInternet(rawMac: String, rawName: String, onSuccess: () -> Unit = {}) {
         val mac = try {
             normalizeMac(rawMac)
         } catch (e: Exception) {
-            showToast(e.message ?: "Invalid MAC address")
+            showToast(e.message ?: "Invalid MAC address", isError = true)
             return
         }
-        val host = sanitizeHostname(rawName, mac)
-        applyInternetChanges(listOf(Triple(mac, host, true)), "Internet blocked", onSuccess)
+        val label = rawName.trim()
+        val host = sanitizeHostname(label, mac)
+        applyInternetChanges(
+            changes = listOf(Triple(mac, host, true)),
+            successMessage = "Internet blocked",
+            labelToSave = if (label.isNotEmpty() && !isPlaceholderName(label, mac)) mac to label else null,
+            onSuccess = onSuccess,
+        )
     }
 
     fun saveNickname(mac: String, nickname: String) {
         val norm = try {
             normalizeMac(mac)
         } catch (e: Exception) {
-            showToast(e.message ?: "Invalid MAC address")
+            showToast(e.message ?: "Invalid MAC address", isError = true)
             return
         }
         val trimmed = nickname.trim()
-        val updated = config.deviceNames.toMutableMap()
-        if (trimmed.isEmpty()) {
-            updated.remove(norm)
-        } else {
-            updated[norm] = trimmed
-        }
-        config = config.copy(deviceNames = updated)
-        store.save(config)
         _ui.update { it.copy(renameTarget = null) }
 
-        val currentRouter = _ui.value.dashboard?.router
-        if (currentRouter != null) {
-            viewModelScope.launch {
+        viewModelScope.launch {
+            stateMutex.withLock {
+                val updated = config.deviceNames.toMutableMap()
+                if (trimmed.isEmpty()) {
+                    updated.remove(norm)
+                } else {
+                    updated[norm] = trimmed
+                }
+                config = config.copy(deviceNames = updated)
+                store.save(config)
+            }
+            val currentRouter = _ui.value.dashboard?.router
+            if (currentRouter != null) {
                 val router = runCatching { client.getState() }.getOrDefault(currentRouter)
                 val dashboard = buildDashboard(router, runDiscovery = false)
                 _ui.update { it.copy(dashboard = dashboard) }
-                showToast(if (trimmed.isEmpty()) "Nickname cleared" else "Renamed to $trimmed")
             }
+            showToast(if (trimmed.isEmpty()) "Nickname cleared" else "Renamed to $trimmed")
         }
     }
 
@@ -417,7 +464,7 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
                         statusText = if (it.connected) "Connected" else "Offline",
                     )
                 }
-                showToast(e.message ?: "Failed to restart WiFi")
+                showToast(e.message ?: "Failed to restart WiFi", isError = true)
             }
         }
     }
@@ -430,15 +477,17 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val router = client.getState()
                 val dashboard = buildDashboard(router, runDiscovery = false)
+                refreshFailCount = 0
                 _ui.update {
                     it.copy(
                         connected = true,
+                        reachable = true,
                         rebooting = false,
                         busy = false,
                         dashboard = dashboard,
                         statusText = "Connected",
                         errorText = null,
-                        localIp = detectLocalIp(),
+                        localIp = detectLocalIp(router.routerUrl),
                     )
                 }
                 showToast("Back online")
@@ -453,26 +502,38 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 rebooting = false,
                 busy = false,
+                reachable = false,
                 statusText = "Offline",
             )
         }
-        showToast("Reconnect timed out")
+        showToast("Reconnect timed out", isError = true)
     }
 
     private fun applyWifiChanges(
         changes: List<Pair<String, Boolean>>,
         successMessage: String,
+        labelToSave: Pair<String, String>? = null,
         onSuccess: () -> Unit = {},
     ) {
         if (!_ui.value.connected || _ui.value.busy || _ui.value.rebooting) return
         viewModelScope.launch {
             _ui.update { it.copy(busy = true, statusText = "Applying WiFi rule...") }
             try {
+                if (labelToSave != null) {
+                    stateMutex.withLock {
+                        val updated = config.deviceNames.toMutableMap()
+                        updated[labelToSave.first] = labelToSave.second
+                        config = config.copy(deviceNames = updated)
+                        store.save(config)
+                    }
+                }
                 val router = client.setWifiBlocks(changes)
                 val dashboard = buildDashboard(router, runDiscovery = false)
+                refreshFailCount = 0
                 _ui.update {
                     it.copy(
                         busy = false,
+                        reachable = true,
                         dashboard = dashboard,
                         statusText = "Connected",
                     )
@@ -481,7 +542,7 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
                 showToast(successMessage)
             } catch (e: Exception) {
                 _ui.update { it.copy(busy = false, statusText = "Connected") }
-                showToast(e.message ?: "Failed to update WiFi blacklist")
+                showToast(e.message ?: "Failed to update WiFi blacklist", isError = true)
             }
         }
     }
@@ -489,26 +550,46 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
     private fun applyInternetChanges(
         changes: List<Triple<String, String, Boolean>>,
         successMessage: String,
+        labelToSave: Pair<String, String>? = null,
         onSuccess: () -> Unit = {},
     ) {
         if (!_ui.value.connected || _ui.value.busy || _ui.value.rebooting) return
         viewModelScope.launch {
             _ui.update { it.copy(busy = true, statusText = "Applying Net rule...") }
             try {
-                val router = client.setInternetBlocks(changes)
-                val dashboard = buildDashboard(router, runDiscovery = false)
+                if (labelToSave != null) {
+                    stateMutex.withLock {
+                        val updated = config.deviceNames.toMutableMap()
+                        updated[labelToSave.first] = labelToSave.second
+                        config = config.copy(deviceNames = updated)
+                        store.save(config)
+                    }
+                }
+                val localIp = detectLocalIp(_ui.value.routerUrl)
+                val outcome = client.setInternetBlocks(changes, selfIp = localIp)
+                val dashboard = buildDashboard(outcome.state, runDiscovery = false)
+                refreshFailCount = 0
                 _ui.update {
                     it.copy(
                         busy = false,
+                        reachable = true,
                         dashboard = dashboard,
                         statusText = "Connected",
+                        localIp = localIp,
                     )
                 }
                 onSuccess()
-                showToast(successMessage)
+                val blockingAny = changes.any { it.third }
+                val noticeMsg = outcome.notice?.takeIf { it.isNotBlank() }
+                val finalMsg = when {
+                    noticeMsg != null -> noticeMsg
+                    blockingAny && outcome.sessionsReset -> "$successMessage (sessions reset)"
+                    else -> successMessage
+                }
+                showToast(finalMsg)
             } catch (e: Exception) {
                 _ui.update { it.copy(busy = false, statusText = "Connected") }
-                showToast(e.message ?: "Failed to update Internet blacklist")
+                showToast(e.message ?: "Failed to update Internet blacklist", isError = true)
             }
         }
     }
@@ -517,43 +598,64 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
         router: DitoRouterState,
         runDiscovery: Boolean,
     ): DashboardData {
-        val localIp = detectLocalIp()
+        val localIp = detectLocalIp(router.routerUrl)
         if (runDiscovery) {
             val ips = router.hosts.map { it.ip }
             val fresh = discoverLanNames(getApplication(), ips, localIp)
-            lanCache.putAll(fresh)
+            stateMutex.withLock {
+                lanCache.putAll(fresh)
+            }
         }
 
-        val wifiSet = router.wifiBlacklist.map { it.uppercase() }.toSet()
+        val (lanSnapshot, cfgSnapshot) = stateMutex.withLock {
+            lanCache.toMap() to config
+        }
+
+        // Active blacklists strictly respect router mode flags
+        val wifiSet = activeWifiBlacklist(router).toSet()
         val netMap = mutableMapOf<String, String>()
-        for (entry in router.internetBlacklist) {
-            if (entry.enabled) {
-                netMap[entry.mac.uppercase()] = entry.hostname
+        if (router.internetMode == "blacklist") {
+            for (entry in router.internetBlacklist) {
+                if (entry.enabled) {
+                    netMap[entry.mac.uppercase()] = entry.hostname
+                }
             }
         }
 
         val byMac = mutableMapOf<String, ResolvedDevice>()
         val cameraMacs = mutableListOf<String>()
+        val updatedKnown = cfgSnapshot.knownDevices.toMutableMap()
+        var knownChanged = false
+        val seenNow = System.currentTimeMillis() / 1000L
 
         for (h in router.hosts) {
             val mac = h.mac.uppercase()
-            val lan = lanCache[h.ip]
+            val lan = lanSnapshot[h.ip]
+            val prevKnown = cfgSnapshot.knownDevices[mac]
             val inferred = inferFromHostnameAndMac(h.hostname, mac)
-            val category = lan?.category
-                ?.takeIf { it != "device" || inferred.category == "device" }
-                ?: inferred.category
+            val isSelf = localIp.isNotEmpty() && h.ip == localIp
 
+            val category = pickRicherCategory(lan?.category, inferred.category, prevKnown?.category)
             if (category == "camera" && mac !in cameraMacs) {
                 cameraMacs.add(mac)
             }
 
-            val custom = config.deviceNames[mac].orEmpty()
+            val custom = cfgSnapshot.deviceNames[mac].orEmpty()
             val model = lan?.model?.takeIf { it.isNotEmpty() }
                 ?: inferred.model
+                ?: prevKnown?.model?.takeIf { it.isNotEmpty() }
                 ?: ""
-            val autoName = lan?.friendlyName?.takeIf { it.isNotEmpty() }
-                ?: inferred.friendlyName
-                ?: ""
+
+            // On Android, if this phone already reports a real hostname (e.g. "Nanami-Phone"),
+            // prefer it over generic Build.MODEL while still keeping Build.MODEL as the model tag.
+            val inferredClean = inferred.friendlyName?.takeIf { !isPlaceholderName(it, mac) }
+            val lanClean = lan?.friendlyName?.takeIf { !isPlaceholderName(it, mac) }
+            val savedClean = prevKnown?.displayName?.takeIf { !isPlaceholderName(it, mac) }
+            val autoName = if (isSelf && inferredClean != null) {
+                inferredClean
+            } else {
+                lanClean ?: inferredClean ?: savedClean ?: ""
+            }
 
             byMac[mac] = ResolvedDevice(
                 mac = mac,
@@ -567,36 +669,55 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
                 connType = h.connType,
                 uptime = h.uptime,
                 online = true,
-                isSelf = localIp.isNotEmpty() && h.ip == localIp,
-                wifiBlocked = router.wifiMode == "deny" && mac in wifiSet,
-                internetBlocked = router.internetMode == "blacklist" && mac in netMap,
+                isSelf = isSelf,
+                wifiBlocked = mac in wifiSet,
+                internetBlocked = mac in netMap,
             )
         }
 
         val allBlockedMacs = (wifiSet + netMap.keys).sorted()
         for (mac in allBlockedMacs) {
             if (mac in byMac) continue
-            val rawHost = netMap[mac].orEmpty()
-            val inferred = inferFromHostnameAndMac(rawHost, mac)
-            if (inferred.category == "camera" && mac !in cameraMacs) {
+            val prevKnown = cfgSnapshot.knownDevices[mac]
+            val netHost = netMap[mac].orEmpty()
+            val effectiveRaw = if (!isPlaceholderName(netHost, mac)) {
+                netHost
+            } else {
+                prevKnown?.rawHostname?.ifBlank { netHost } ?: netHost
+            }
+            val inferred = inferFromHostnameAndMac(effectiveRaw, mac)
+            val category = pickRicherCategory(prevKnown?.category, inferred.category, "device")
+            if (category == "camera" && mac !in cameraMacs) {
                 cameraMacs.add(mac)
             }
-            val custom = config.deviceNames[mac].orEmpty()
+
+            val custom = cfgSnapshot.deviceNames[mac].orEmpty()
+            val savedName = prevKnown?.displayName?.takeIf { !isPlaceholderName(it, mac) }
+            val inferredClean = inferred.friendlyName?.takeIf { !isPlaceholderName(it, mac) }
+            val netFallback = netHost.takeIf { !isPlaceholderName(it, mac) }
+
+            val displayName = custom.ifEmpty {
+                savedName ?: inferredClean ?: netFallback ?: ""
+            }
+            val model = prevKnown?.model?.takeIf { it.isNotEmpty() }
+                ?: inferred.model
+                ?: ""
+
             byMac[mac] = ResolvedDevice(
                 mac = mac,
-                displayName = custom.ifEmpty { inferred.friendlyName.orEmpty() },
+                displayName = displayName,
                 customName = custom,
-                rawHostname = rawHost,
-                model = inferred.model.orEmpty(),
-                category = inferred.category,
+                rawHostname = effectiveRaw,
+                model = model,
+                category = category,
                 ip = "",
-                ssid = "",
+                ssid = prevKnown?.lastSsid.orEmpty(),
                 connType = "wifi",
                 uptime = 0L,
                 online = false,
                 isSelf = false,
-                wifiBlocked = router.wifiMode == "deny" && mac in wifiSet,
-                internetBlocked = router.internetMode == "blacklist" && mac in netMap,
+                wifiBlocked = mac in wifiSet,
+                internetBlocked = mac in netMap,
             )
         }
 
@@ -606,14 +727,14 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
             compareByDescending<ResolvedDevice> { it.online }
                 .thenByDescending { it.category == "camera" }
                 .thenByDescending { it.isSelf }
-                .thenBy { it.ip }
+                .thenBy { ipv4SortKey(it.ip) }
                 .thenBy { it.mac }
         )
 
         var unknownOnlineIdx = 0
         var unknownBlockedIdx = 0
         val resolved = sorted.map { device ->
-            if (device.displayName.isNotEmpty()) {
+            val finalDevice = if (device.displayName.isNotEmpty()) {
                 device
             } else {
                 val fallback = when {
@@ -629,6 +750,58 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 device.copy(displayName = fallback)
             }
+
+            // Persist meaningful identity for online devices so names/icons survive blocking!
+            if (finalDevice.online) {
+                val prev = updatedKnown[finalDevice.mac]
+                val bestPersistName = when {
+                    finalDevice.customName.isNotEmpty() -> finalDevice.customName
+                    !isPlaceholderName(finalDevice.displayName, finalDevice.mac) -> finalDevice.displayName
+                    else -> prev?.displayName.orEmpty()
+                }
+                val bestRaw = if (!isPlaceholderName(finalDevice.rawHostname, finalDevice.mac)) {
+                    finalDevice.rawHostname
+                } else {
+                    prev?.rawHostname.orEmpty()
+                }
+                val candidate = KnownDevice(
+                    displayName = bestPersistName,
+                    rawHostname = bestRaw,
+                    model = finalDevice.model,
+                    category = finalDevice.category,
+                    lastIp = finalDevice.ip,
+                    lastSsid = finalDevice.ssid,
+                    lastSeen = prev?.lastSeen ?: seenNow,
+                )
+                val meaningfulDiff = if (prev == null) {
+                    candidate.displayName.isNotEmpty() ||
+                        candidate.rawHostname.isNotEmpty() ||
+                        candidate.model.isNotEmpty() ||
+                        candidate.category != "device"
+                } else {
+                    prev.displayName != candidate.displayName ||
+                        prev.rawHostname != candidate.rawHostname ||
+                        prev.model != candidate.model ||
+                        prev.category != candidate.category ||
+                        prev.lastIp != candidate.lastIp ||
+                        prev.lastSsid != candidate.lastSsid
+                }
+                if (meaningfulDiff) {
+                    updatedKnown[finalDevice.mac] = candidate.copy(lastSeen = seenNow)
+                    knownChanged = true
+                }
+            }
+
+            finalDevice
+        }
+
+        if (knownChanged) {
+            stateMutex.withLock {
+                val merged = config.knownDevices.toMutableMap()
+                merged.putAll(updatedKnown)
+                config = config.copy(knownDevices = merged)
+                store.save(config)
+            }
         }
 
         return DashboardData(router = router, devices = resolved)
@@ -640,19 +813,21 @@ class DitoViewModel(application: Application) : AndroidViewModel(application) {
             while (true) {
                 delay(10_000L)
                 val s = _ui.value
-                if (s.connected && s.view != DitoView.LOGIN && !s.busy && !s.rebooting) {
+                if (s.connected && s.view != DitoView.LOGIN && !s.busy && !s.rebooting && !refreshingBackground) {
                     refresh(manual = false, rescanNames = false)
                 }
             }
         }
     }
 
-    private fun showToast(message: String) {
+    private fun showToast(message: String, isError: Boolean = false) {
         toastJob?.cancel()
-        _ui.update { it.copy(toastText = message) }
+        _ui.update { it.copy(toastText = message, toastIsError = isError) }
         toastJob = viewModelScope.launch {
-            delay(3_200L)
-            _ui.update { if (it.toastText == message) it.copy(toastText = null) else it }
+            delay(if (isError) 4_500L else 3_200L)
+            _ui.update {
+                if (it.toastText == message) it.copy(toastText = null, toastIsError = false) else it
+            }
         }
     }
 

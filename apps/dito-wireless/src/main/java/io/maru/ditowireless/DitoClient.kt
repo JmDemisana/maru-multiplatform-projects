@@ -5,6 +5,7 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -26,6 +27,7 @@ private val LOGIN_HMAC_KEY = "0123456789".toByteArray(Charsets.UTF_8)
 private val MG_MEDIA_TYPE = "application/x-mgdata".toMediaType()
 const val MAX_WIFI_BLACKLIST = 8
 const val MAX_INTERNET_BLACKLIST = 64
+private const val SESSION_RESET_PULSE_MS = 1500L
 
 data class DitoHost(
     val hostname: String,
@@ -55,6 +57,43 @@ data class DitoRouterState(
     val internetBlacklist: List<InternetBlockEntry>,
     val internetMaxSlots: Int = MAX_INTERNET_BLACKLIST,
 )
+
+data class InternetBlockOutcome(
+    val state: DitoRouterState,
+    val sessionsReset: Boolean,
+    val notice: String? = null,
+)
+
+fun normalizeRouterUrl(raw: String): String {
+    val trimmed = raw.trim().trimEnd('/')
+    if (trimmed.isEmpty()) return "http://192.168.8.1"
+    return if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+        trimmed
+    } else {
+        "http://$trimmed"
+    }
+}
+
+fun extractRouterHost(url: String): String {
+    val normalized = normalizeRouterUrl(url)
+    val withoutScheme = normalized
+        .removePrefix("http://")
+        .removePrefix("https://")
+    val hostPort = withoutScheme.substringBefore('/')
+    return hostPort.substringBefore(':').ifBlank { "192.168.8.1" }
+}
+
+fun activeWifiBlacklist(state: DitoRouterState): List<String> {
+    if (state.wifiMode != "deny") return emptyList()
+    val out = mutableListOf<String>()
+    for (m in state.wifiBlacklist) {
+        val up = m.trim().uppercase()
+        if (up.isNotEmpty() && up !in out) {
+            out.add(up)
+        }
+    }
+    return out
+}
 
 private class InMemoryCookieJar : CookieJar {
     private val store = ConcurrentHashMap<String, MutableList<Cookie>>()
@@ -94,7 +133,7 @@ class DitoClient(initialUrl: String = "http://192.168.8.1") {
 
     private var http: OkHttpClient = buildClient()
     @Volatile
-    var baseUrl: String = initialUrl.trim().trimEnd('/')
+    var baseUrl: String = normalizeRouterUrl(initialUrl)
         private set
 
     private var username: String = ""
@@ -222,7 +261,7 @@ class DitoClient(initialUrl: String = "http://192.168.8.1") {
     suspend fun login(url: String, user: String, pass: String): DitoRouterState =
         withContext(Dispatchers.IO) {
             mutex.withLock {
-                val cleanUrl = url.trim().trimEnd('/')
+                val cleanUrl = normalizeRouterUrl(url)
                 if (cleanUrl != baseUrl) {
                     cookieJar.clear()
                     http = buildClient()
@@ -258,14 +297,14 @@ class DitoClient(initialUrl: String = "http://192.168.8.1") {
                         mac = mac,
                         ip = item.strOrEmpty("rt_hosts_ip").trim(),
                         connType = item.strOrEmpty("rt_hosts_type").ifBlank { "wifi" },
-                        ssid = item.strOrEmpty("rt_hosts_ssid"),
+                        ssid = item.strOrEmpty("rt_hosts_ssid").trim(),
                         uptime = item.longOrDefault("rt_hosts_uptime", 0L),
                         onlineTime = item.strOrEmpty("rt_hosts_online_time").trim(),
                     )
                 )
             }
         }
-        hosts.sortBy { it.ip }
+        hosts.sortBy { ipv4SortKey(it.ip) }
 
         val keys = JsonArray().apply {
             add("wifi_macfilter_mode")
@@ -322,11 +361,52 @@ class DitoClient(initialUrl: String = "http://192.168.8.1") {
         )
     }
 
+    private fun applyWifiAclUnlocked(mode: String, deny: List<String>) {
+        if (mode != "deny" || deny.isEmpty()) {
+            val firstTry = runCatching {
+                callAuthed(
+                    "/action/wifi_set_macfilter_params",
+                    JsonObject().apply {
+                        addProperty("wifi_macfilter_mode", "acl_disable")
+                        addProperty("wifi_macfilter_deny_list", "")
+                    }
+                )
+            }.getOrNull()
+            if (firstTry != null && firstTry.intOrDefault("retcode", -1) == 0) {
+                return
+            }
+            val fallback = callAuthed(
+                "/action/wifi_set_macfilter_params",
+                JsonObject().apply {
+                    addProperty("wifi_macfilter_mode", "acl_disable")
+                }
+            )
+            val ret = fallback.intOrDefault("retcode", -1)
+            if (ret != 0) {
+                throw IllegalStateException("Router rejected WiFi blacklist disable (retcode=$ret)")
+            }
+            return
+        }
+
+        val resp = callAuthed(
+            "/action/wifi_set_macfilter_params",
+            JsonObject().apply {
+                addProperty("wifi_macfilter_mode", "deny")
+                addProperty("wifi_macfilter_deny_list", deny.joinToString(";"))
+            }
+        )
+        val ret = resp.intOrDefault("retcode", -1)
+        if (ret != 0) {
+            throw IllegalStateException("Router rejected WiFi blacklist update (retcode=$ret)")
+        }
+    }
+
     suspend fun setWifiBlocks(changes: List<Pair<String, Boolean>>): DitoRouterState =
         withContext(Dispatchers.IO) {
             mutex.withLock {
                 val state = getStateUnlocked()
-                val deny = state.wifiBlacklist.toMutableList()
+                // Only carry forward existing deny_list entries when deny mode is actually active.
+                val deny = activeWifiBlacklist(state).toMutableList()
 
                 for ((rawMac, block) in changes) {
                     val mac = normalizeMac(rawMac)
@@ -334,7 +414,7 @@ class DitoClient(initialUrl: String = "http://192.168.8.1") {
                         if (deny.none { it.equals(mac, ignoreCase = true) }) {
                             if (deny.size >= MAX_WIFI_BLACKLIST) {
                                 throw IllegalStateException(
-                                    "WiFi Access Blacklist is full ($MAX_WIFI_BLACKLIST/$MAX_WIFI_BLACKLIST slots). Remove a MAC or use Block from Internet Access (64 slots)."
+                                    "WiFi Access Blacklist is full ($MAX_WIFI_BLACKLIST/$MAX_WIFI_BLACKLIST slots). Remove a MAC or use Block Internet (64 slots)."
                                 )
                             }
                             deny.add(mac)
@@ -344,106 +424,173 @@ class DitoClient(initialUrl: String = "http://192.168.8.1") {
                     }
                 }
 
-                val payload = if (deny.isEmpty()) {
-                    JsonObject().apply {
-                        addProperty("wifi_macfilter_mode", "acl_disable")
-                    }
+                if (deny.isEmpty()) {
+                    applyWifiAclUnlocked("acl_disable", emptyList())
                 } else {
-                    JsonObject().apply {
-                        addProperty("wifi_macfilter_mode", "deny")
-                        addProperty("wifi_macfilter_deny_list", deny.joinToString(";"))
-                    }
-                }
-
-                val resp = callAuthed("/action/wifi_set_macfilter_params", payload)
-                val ret = resp.intOrDefault("retcode", -1)
-                if (ret != 0) {
-                    throw IllegalStateException("Router rejected WiFi blacklist update (retcode=$ret)")
+                    applyWifiAclUnlocked("deny", deny)
                 }
                 getStateUnlocked()
             }
         }
 
-    suspend fun setInternetBlocks(changes: List<Triple<String, String, Boolean>>): DitoRouterState =
-        withContext(Dispatchers.IO) {
-            mutex.withLock {
-                var state = getStateUnlocked()
-                val addingAny = changes.any { it.third }
-                if (addingAny && state.internetMode != "blacklist") {
-                    val sw = callAuthed(
-                        "/action/router_set_macfilter_params",
-                        JsonObject().apply {
-                            addProperty("rt_obj_opt_type", "switch")
-                            addProperty("rt_macfilter_type", "blacklist")
-                        }
-                    )
-                    val ret = sw.intOrDefault("retcode", -1)
-                    if (ret != 0) {
-                        throw IllegalStateException("Could not enable Internet Blacklist mode (retcode=$ret)")
+    suspend fun setInternetBlocks(
+        changes: List<Triple<String, String, Boolean>>,
+        selfIp: String = "",
+    ): InternetBlockOutcome = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            var state = getStateUnlocked()
+            val addingAny = changes.any { it.third }
+            if (addingAny && state.internetMode != "blacklist") {
+                val sw = callAuthed(
+                    "/action/router_set_macfilter_params",
+                    JsonObject().apply {
+                        addProperty("rt_obj_opt_type", "switch")
+                        addProperty("rt_macfilter_type", "blacklist")
                     }
-                    state = getStateUnlocked()
+                )
+                val ret = sw.intOrDefault("retcode", -1)
+                if (ret != 0) {
+                    throw IllegalStateException("Could not enable Internet Blacklist mode (retcode=$ret)")
                 }
+                state = getStateUnlocked()
+            }
 
-                val usedIds = state.internetBlacklist.map { it.id }.toMutableList()
-                val existing = state.internetBlacklist.toMutableList()
+            val usedIds = state.internetBlacklist.map { it.id }.toMutableList()
+            val existing = state.internetBlacklist.toMutableList()
+            val newlyBlockedMacs = mutableListOf<String>()
 
-                for ((rawMac, rawHost, block) in changes) {
-                    val mac = normalizeMac(rawMac)
-                    val cleanHost = sanitizeHostname(rawHost, mac)
-                    if (block) {
-                        val found = existing.find { it.mac.equals(mac, ignoreCase = true) }
-                        if (found != null) {
-                            if (!found.enabled) {
-                                val info = "${found.id},$cleanHost,$mac,enable"
-                                callAuthed(
-                                    "/action/router_set_macfilter_params",
-                                    JsonObject().apply {
-                                        addProperty("rt_obj_opt_type", "modify")
-                                        addProperty("rt_obj_value_info", info)
-                                    }
-                                )
-                            }
-                        } else {
-                            val slot = (0 until MAX_INTERNET_BLACKLIST).firstOrNull { it !in usedIds }
-                                ?: throw IllegalStateException("Internet Access Blacklist is full (64/64 slots)")
-                            usedIds.add(slot)
-                            val info = "$slot,$cleanHost,$mac,enable"
+            for ((rawMac, rawHost, block) in changes) {
+                val mac = normalizeMac(rawMac)
+                val cleanHost = sanitizeHostname(rawHost, mac)
+                if (block) {
+                    val foundIdx = existing.indexOfFirst { it.mac.equals(mac, ignoreCase = true) }
+                    if (foundIdx >= 0) {
+                        val found = existing[foundIdx]
+                        if (!found.enabled) {
+                            val info = "${found.id},$cleanHost,$mac,enable"
                             val r = callAuthed(
                                 "/action/router_set_macfilter_params",
                                 JsonObject().apply {
-                                    addProperty("rt_obj_opt_type", "add")
+                                    addProperty("rt_obj_opt_type", "modify")
                                     addProperty("rt_obj_value_info", info)
                                 }
                             )
                             val ret = r.intOrDefault("retcode", -1)
                             if (ret != 0) {
-                                throw IllegalStateException("Failed to add $mac to Internet Blacklist (retcode=$ret)")
+                                throw IllegalStateException("Failed to enable $mac in Internet Blacklist (retcode=$ret)")
                             }
-                            existing.add(InternetBlockEntry(slot, cleanHost, mac, true))
+                            existing[foundIdx] = found.copy(hostname = cleanHost, enabled = true)
                         }
                     } else {
-                        val idx = existing.indexOfFirst { it.mac.equals(mac, ignoreCase = true) }
-                        if (idx >= 0) {
-                            val entry = existing.removeAt(idx)
-                            usedIds.remove(entry.id)
-                            val r = callAuthed(
-                                "/action/router_set_macfilter_params",
-                                JsonObject().apply {
-                                    addProperty("rt_obj_opt_type", "del")
-                                    addProperty("rt_obj_value_info", entry.id.toString())
-                                }
-                            )
-                            val ret = r.intOrDefault("retcode", -1)
-                            if (ret != 0) {
-                                throw IllegalStateException("Failed to remove $mac from Internet Blacklist (retcode=$ret)")
+                        val slot = (0 until MAX_INTERNET_BLACKLIST).firstOrNull { it !in usedIds }
+                            ?: throw IllegalStateException("Internet Access Blacklist is full (64/64 slots)")
+                        usedIds.add(slot)
+                        val info = "$slot,$cleanHost,$mac,enable"
+                        val r = callAuthed(
+                            "/action/router_set_macfilter_params",
+                            JsonObject().apply {
+                                addProperty("rt_obj_opt_type", "add")
+                                addProperty("rt_obj_value_info", info)
                             }
+                        )
+                        val ret = r.intOrDefault("retcode", -1)
+                        if (ret != 0) {
+                            throw IllegalStateException("Failed to add $mac to Internet Blacklist (retcode=$ret)")
+                        }
+                        existing.add(InternetBlockEntry(slot, cleanHost, mac, true))
+                    }
+                    if (newlyBlockedMacs.none { it.equals(mac, ignoreCase = true) }) {
+                        newlyBlockedMacs.add(mac)
+                    }
+                } else {
+                    // Remove ALL matching entries (in case duplicates exist from router web UI)
+                    val matchingIds = existing
+                        .filter { it.mac.equals(mac, ignoreCase = true) }
+                        .map { it.id }
+                    for (entryId in matchingIds) {
+                        val r = callAuthed(
+                            "/action/router_set_macfilter_params",
+                            JsonObject().apply {
+                                addProperty("rt_obj_opt_type", "del")
+                                addProperty("rt_obj_value_info", entryId.toString())
+                            }
+                        )
+                        val ret = r.intOrDefault("retcode", -1)
+                        if (ret != 0) {
+                            throw IllegalStateException("Failed to remove $mac from Internet Blacklist (retcode=$ret)")
+                        }
+                        existing.removeAll { it.id == entryId }
+                        usedIds.remove(entryId)
+                    }
+                }
+            }
+
+            // Surgical 1.5s hostapd ACL deauth pulse for newly blocked online WiFi devices (never self!)
+            // Defeats DITO CPE iptables `ACCEPT state RELATED,ESTABLISHED` sitting above FORWARD_MACFILTE.
+            var sessionsReset = false
+            var notice: String? = null
+
+            if (newlyBlockedMacs.isNotEmpty()) {
+                val activeWifi = activeWifiBlacklist(state)
+                val toKick = newlyBlockedMacs.filter { mac ->
+                    val alreadyWifiBlocked = activeWifi.any { it.equals(mac, ignoreCase = true) }
+                    if (alreadyWifiBlocked) {
+                        false
+                    } else {
+                        state.hosts.any { h ->
+                            h.mac.equals(mac, ignoreCase = true) &&
+                                h.connType.equals("wifi", ignoreCase = true) &&
+                                (selfIp.isEmpty() || h.ip != selfIp)
                         }
                     }
                 }
 
-                getStateUnlocked()
+                if (toKick.isNotEmpty()) {
+                    if (state.wifiMode == "acl_disable" || state.wifiMode == "deny") {
+                        val origMode = state.wifiMode
+                        val origDeny = activeWifi
+                        val freeSlots = (MAX_WIFI_BLACKLIST - origDeny.size).coerceAtLeast(0)
+                        if (freeSlots > 0) {
+                            var pulseOk = true
+                            for (chunk in toKick.chunked(freeSlots)) {
+                                val tempDeny = origDeny + chunk
+                                val applied = runCatching { applyWifiAclUnlocked("deny", tempDeny) }.isSuccess
+                                if (applied) {
+                                    delay(SESSION_RESET_PULSE_MS)
+                                    var restored = false
+                                    for (attempt in 0 until 3) {
+                                        if (runCatching { applyWifiAclUnlocked(origMode, origDeny) }.isSuccess) {
+                                            restored = true
+                                            break
+                                        }
+                                        delay(400L)
+                                    }
+                                    if (!restored) pulseOk = false
+                                } else {
+                                    pulseOk = false
+                                }
+                            }
+                            if (pulseOk) {
+                                sessionsReset = true
+                            } else {
+                                notice = "Internet blocked; reconnect device to drop active sessions"
+                            }
+                        } else {
+                            notice = "Internet blocked (WiFi blacklist 8/8 full; reconnect device to drop active sessions)"
+                        }
+                    } else {
+                        notice = "Internet blocked (WiFi whitelist active; reconnect device to drop active sessions)"
+                    }
+                }
             }
+
+            InternetBlockOutcome(
+                state = getStateUnlocked(),
+                sessionsReset = sessionsReset,
+                notice = notice,
+            )
         }
+    }
 
     suspend fun rebootRouter() = withContext(Dispatchers.IO) {
         mutex.withLock {

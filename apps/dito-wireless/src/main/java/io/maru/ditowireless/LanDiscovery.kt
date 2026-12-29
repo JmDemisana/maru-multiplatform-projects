@@ -40,6 +40,51 @@ fun cameraSlotName(mac: String, cameraOrder: List<String>): String = when (mac.u
     }
 }
 
+fun isPlaceholderName(name: String, mac: String): Boolean {
+    val trimmed = name.trim()
+    if (trimmed.isEmpty()) return true
+    val upper = trimmed.uppercase()
+    val macUpper = mac.trim().uppercase()
+    val macCompact = macUpper.replace(":", "")
+    if (upper == macUpper || upper.replace('-', ':') == macUpper || upper == macCompact) {
+        return true
+    }
+    if (upper.length == 17 && (upper.count { it == ':' } == 5 || upper.count { it == '-' } == 5)) {
+        return true
+    }
+    if (upper.startsWith("DEV_") && upper.length == 10 &&
+        upper.substring(4).all { it in '0'..'9' || it in 'A'..'F' }
+    ) {
+        return true
+    }
+    if (upper.startsWith("UNKNOWN DEVICE ")) {
+        val rest = upper.removePrefix("UNKNOWN DEVICE ")
+        if (rest.isNotEmpty() && rest.all { it.isDigit() }) return true
+    }
+    if (upper.startsWith("BLOCKED DEVICE ")) {
+        val rest = upper.removePrefix("BLOCKED DEVICE ")
+        if (rest.isNotEmpty() && rest.all { it.isDigit() }) return true
+    }
+    return false
+}
+
+fun ipv4SortKey(ip: String): Long {
+    val parts = ip.trim().split('.')
+    if (parts.size == 4) {
+        val octets = parts.map { it.toIntOrNull() }
+        if (octets.all { it != null && it in 0..255 }) {
+            return (octets[0]!!.toLong() shl 24) or
+                (octets[1]!!.toLong() shl 16) or
+                (octets[2]!!.toLong() shl 8) or
+                octets[3]!!.toLong()
+        }
+    }
+    return Long.MAX_VALUE
+}
+
+private fun hasWordToken(upper: String, token: String): Boolean =
+    upper.split(Regex("[^A-Z0-9]+")).any { it == token }
+
 fun inferFromHostnameAndMac(hostname: String, mac: String): InferredDevice {
     val h = hostname.trim()
     val hu = h.uppercase()
@@ -57,31 +102,45 @@ fun inferFromHostnameAndMac(hostname: String, mac: String): InferredDevice {
     if (hu.startsWith("BRW") && hu.length >= 12) {
         return InferredDevice("Brother Printer", h, "printer")
     }
+    if (hu.contains("IPCAM") || hu.contains("CCTV") || hasWordToken(hu, "CAM") || hasWordToken(hu, "CAMERA")) {
+        return InferredDevice(humanizeHostname(h), "IP Camera", "camera")
+    }
     if (hu.contains("MATEPAD") || hu.startsWith("BAH") || hu.startsWith("DBY") || hu.startsWith("BTK")) {
         return InferredDevice(humanizeHostname(h), "Huawei Tablet", "tablet")
     }
-    if (hu.contains("TAB") || hu.contains("IPAD")) {
+    if (hasWordToken(hu, "TAB") || hu.contains("IPAD") || hu.contains("TABLET")) {
         return InferredDevice(humanizeHostname(h), "Tablet", "tablet")
     }
-    if (hu.contains("BRAVIA") || hu.contains("CHROMECAST") || hu.contains("ANDROIDTV") || hu.contains("TV")) {
+    if (hu.contains("BRAVIA") || hu.contains("CHROMECAST") || hu.contains("ANDROIDTV") || hasWordToken(hu, "TV")) {
         return InferredDevice(humanizeHostname(h), "Smart TV", "tv")
     }
     if (hu.contains("REDMI") || hu.contains("POCO") || hu.contains("XIAOMI")) {
         return InferredDevice(humanizeHostname(h), "Xiaomi / Redmi", "phone")
     }
-    if (hu.contains("IPHONE") || hu.contains("PHONE") || hu.startsWith("SM-") ||
-        hu.contains("GALAXY") || hu.contains("OPPO") || hu.contains("VIVO") ||
-        hu.contains("REALME") || hu.contains("PIXEL")
+    if (hu.contains("IPHONE") ||
+        hasWordToken(hu, "PHONE") ||
+        hu.startsWith("SM-") ||
+        hu.contains("GALAXY") ||
+        hu.contains("OPPO") ||
+        hu.contains("VIVO") ||
+        hu.contains("REALME") ||
+        hu.contains("PIXEL") ||
+        hu.contains("ONEPLUS") ||
+        hu.contains("TECNO") ||
+        hu.contains("INFINIX")
     ) {
         return InferredDevice(humanizeHostname(h), "Smartphone", "phone")
     }
-    if (hu.contains("DESKTOP") || hu.contains("LAPTOP") || hu.contains("PC") || hu.contains("MACBOOK")) {
+    if (hu.contains("DESKTOP") ||
+        hu.contains("LAPTOP") ||
+        hu.contains("MACBOOK") ||
+        hu.startsWith("WIN-") ||
+        hasWordToken(hu, "PC")
+    ) {
         return InferredDevice(humanizeHostname(h), "Computer", "pc")
     }
 
-    val looksLikeMac = h.isEmpty() || h.equals(mu, ignoreCase = true) ||
-        (h.length == 17 && h.count { it == ':' } == 5)
-    if (!looksLikeMac) {
+    if (!isPlaceholderName(h, mu)) {
         return InferredDevice(humanizeHostname(h), null, "device")
     }
 
@@ -128,16 +187,19 @@ fun extractXmlTag(xml: String, tag: String): String? {
     return xml.substring(contentStart, endIdx).trim().ifEmpty { null }
 }
 
-fun detectLocalIp(): String {
-    try {
-        DatagramSocket().use { sock ->
-            sock.connect(InetSocketAddress("192.168.8.1", 80))
-            val addr = sock.localAddress
-            if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isAnyLocalAddress) {
-                return addr.hostAddress.orEmpty()
+fun detectLocalIp(routerUrl: String = "http://192.168.8.1"): String {
+    val routerHost = extractRouterHost(routerUrl)
+    for (target in listOf(routerHost, "192.168.8.1", "8.8.8.8").distinct()) {
+        try {
+            DatagramSocket().use { sock ->
+                sock.connect(InetSocketAddress(target, 80))
+                val addr = sock.localAddress
+                if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isAnyLocalAddress) {
+                    return addr.hostAddress.orEmpty()
+                }
             }
+        } catch (_: Exception) {
         }
-    } catch (_: Exception) {
     }
     return try {
         val interfaces = NetworkInterface.getNetworkInterfaces() ?: return ""
@@ -163,14 +225,19 @@ suspend fun discoverLanNames(
     val results = mutableMapOf<String, DiscoveredDeviceInfo>()
 
     if (localIp.isNotEmpty()) {
-        val phoneModel = listOfNotNull(
-            Build.MANUFACTURER?.takeIf { it.isNotBlank() },
-            Build.MODEL?.takeIf { it.isNotBlank() },
-        ).joinToString(" ").ifBlank { "This Phone" }
+        val mfg = Build.MANUFACTURER?.trim()?.takeIf { it.isNotBlank() }
+            ?.replaceFirstChar { it.uppercaseChar() }
+        val mdl = Build.MODEL?.trim()?.takeIf { it.isNotBlank() }
+        val phoneModel = when {
+            mfg != null && mdl != null && !mdl.startsWith(mfg, ignoreCase = true) -> "$mfg $mdl"
+            mdl != null -> mdl
+            mfg != null -> mfg
+            else -> "This Phone"
+        }
         results[localIp] = DiscoveredDeviceInfo(
             ip = localIp,
             friendlyName = phoneModel,
-            model = "Android Device",
+            model = phoneModel,
             category = "phone",
         )
     }
@@ -184,7 +251,7 @@ suspend fun discoverLanNames(
     }.getOrNull()
 
     try {
-        val ssdpLocs = probeSsdpLocations()
+        val ssdpLocs = probeSsdpLocations().filter { (ip, _) -> ip != localIp }
         val nbNames = probeNetbios(ips, localIp)
         val linklemoIps = probeLinklemoIps(ips)
 
@@ -204,6 +271,7 @@ suspend fun discoverLanNames(
         }
 
         for (info in httpInfos) {
+            if (info.ip == localIp) continue
             val prev = results[info.ip]
             if (prev == null || prev.friendlyName.isEmpty() || info.model.length > prev.model.length) {
                 results[info.ip] = info
@@ -211,6 +279,7 @@ suspend fun discoverLanNames(
         }
 
         for ((ip, name) in nbNames) {
+            if (ip == localIp) continue
             results.putIfAbsent(
                 ip,
                 DiscoveredDeviceInfo(ip, name, "Windows / SMB", "pc")

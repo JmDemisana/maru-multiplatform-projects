@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.Print
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.PublicOff
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Router
 import androidx.compose.material.icons.outlined.Search
@@ -113,7 +114,7 @@ private fun DitoAppRoot(state: DitoUiState, viewModel: DitoViewModel) {
     val context = LocalContext.current
 
     fun openRawAdmin() {
-        val url = "${state.routerUrl.trim().trimEnd('/').ifEmpty { "http://192.168.8.1" }}/common/home.html"
+        val url = "${normalizeRouterUrl(state.routerUrl)}/common/home.html"
         runCatching {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
         }
@@ -147,6 +148,12 @@ private fun DitoAppRoot(state: DitoUiState, viewModel: DitoViewModel) {
                         onClick = { viewModel.setView(DitoView.LOGIN) },
                     )
                     RibbonSeparator()
+                    RibbonButton(
+                        icon = Icons.Outlined.Refresh,
+                        label = "Refresh",
+                        enabled = state.connected && !state.busy && !state.rebooting,
+                        onClick = { viewModel.refresh(manual = true, rescanNames = false) },
+                    )
                     RibbonButton(
                         icon = Icons.Outlined.Search,
                         label = if (state.scanningNames) "Scanning..." else "Scan",
@@ -184,7 +191,10 @@ private fun DitoAppRoot(state: DitoUiState, viewModel: DitoViewModel) {
                         .clickable { viewModel.dismissToast() },
                     shape = MaruShape,
                     color = MaruPanelSolid,
-                    border = BorderStroke(1.dp, MaruAccentBorder),
+                    border = BorderStroke(
+                        1.dp,
+                        if (state.toastIsError) MaruDangerBorder else MaruAccentBorder,
+                    ),
                 ) {
                     Row(
                         Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
@@ -193,7 +203,7 @@ private fun DitoAppRoot(state: DitoUiState, viewModel: DitoViewModel) {
                     ) {
                         Text(
                             toast,
-                            color = MaruTextStrong,
+                            color = if (state.toastIsError) MaruDanger else MaruTextStrong,
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.Medium,
                             modifier = Modifier.weight(1f, fill = false),
@@ -261,25 +271,31 @@ private fun DitoAppRoot(state: DitoUiState, viewModel: DitoViewModel) {
 
 @Composable
 private fun HeaderBar(state: DitoUiState) {
-    val hostText = state.routerUrl
+    val hostText = normalizeRouterUrl(state.routerUrl)
         .removePrefix("http://")
         .removePrefix("https://")
         .trimEnd('/')
         .ifBlank { "192.168.8.1" }
 
     val statusText = when {
-        state.rebooting -> "Rebooting"
-        state.connected -> hostText
+        state.rebooting -> "Restarting..."
+        state.connected && state.reachable -> hostText
+        state.connected && !state.reachable -> "Offline"
+        state.statusText == "Login Failed" -> "Login Failed"
         else -> "Offline"
     }
     val statusColor = when {
         state.rebooting -> MaruWarn
-        state.connected -> MaruSuccess
+        state.connected && state.reachable -> MaruSuccess
+        state.connected && !state.reachable -> MaruWarn
+        state.statusText == "Login Failed" -> MaruDanger
         else -> MaruTextFaint
     }
     val statusBorder = when {
         state.rebooting -> MaruWarnBorder
-        state.connected -> MaruSuccessBorder
+        state.connected && state.reachable -> MaruSuccessBorder
+        state.connected && !state.reachable -> MaruWarnBorder
+        state.statusText == "Login Failed" -> MaruDangerBorder
         else -> MaruBorderSoft
     }
 
@@ -358,17 +374,23 @@ private fun DevicesScreen(state: DitoUiState, viewModel: DitoViewModel) {
         }
         val matchQuery = query.isEmpty() ||
             d.displayName.lowercase().contains(query) ||
+            d.customName.lowercase().contains(query) ||
             d.rawHostname.lowercase().contains(query) ||
             d.model.lowercase().contains(query) ||
             d.ip.lowercase().contains(query) ||
-            d.mac.lowercase().contains(query)
+            d.mac.lowercase().contains(query) ||
+            d.ssid.lowercase().contains(query)
         matchFilter && matchQuery
     }
 
     val totalCount = allDevices.size
     val onlineCount = allDevices.count { it.online }
-    val wifiUsed = if (router.wifiMode == "deny") router.wifiBlacklist.size else 0
-    val netUsed = router.internetBlacklist.count { it.enabled }
+    val wifiUsed = activeWifiBlacklist(router).size
+    val netUsed = if (router.internetMode == "blacklist") {
+        router.internetBlacklist.count { it.enabled }
+    } else {
+        0
+    }
 
     val cameras = filtered.filter { it.category == "camera" }
     val otherOnline = filtered.filter { it.online && it.category != "camera" }
@@ -520,9 +542,10 @@ private fun DevicesScreen(state: DitoUiState, viewModel: DitoViewModel) {
 
     if (showBlockMacDialog) {
         BlockMacDialog(
+            enabled = !state.busy && !state.rebooting,
             onDismiss = { showBlockMacDialog = false },
-            onBlockWifi = { mac ->
-                viewModel.addManualWifi(mac) { showBlockMacDialog = false }
+            onBlockWifi = { mac, label ->
+                viewModel.addManualWifi(mac, label) { showBlockMacDialog = false }
             },
             onBlockNet = { mac, label ->
                 viewModel.addManualInternet(mac, label) { showBlockMacDialog = false }
@@ -551,6 +574,13 @@ private fun DeviceCard(
     val showModelTag = device.model.isNotBlank() &&
         modelLower != device.displayName.trim().lowercase() &&
         modelLower !in GENERIC_MODELS
+
+    val netTag = when {
+        !device.online -> null
+        device.connType.equals("lan", ignoreCase = true) -> "LAN"
+        device.ssid.isNotBlank() -> device.ssid
+        else -> null
+    }
 
     val metaText = if (device.online) {
         buildList {
@@ -613,6 +643,9 @@ private fun DeviceCard(
                         if (device.isSelf) {
                             TagLabel("THIS PHONE", color = MaruAccentText, border = MaruAccentBorder)
                         }
+                        if (netTag != null) {
+                            TagLabel(netTag, color = MaruTextMuted, border = MaruBorderSoft)
+                        }
                         if (showModelTag) {
                             TagLabel(device.model, color = MaruTextMuted, border = MaruBorderSoft)
                         }
@@ -626,11 +659,15 @@ private fun DeviceCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                IconButton(onClick = onRename, modifier = Modifier.size(32.dp)) {
+                IconButton(
+                    onClick = onRename,
+                    enabled = enabled,
+                    modifier = Modifier.size(32.dp),
+                ) {
                     Icon(
                         Icons.Outlined.Edit,
                         contentDescription = "Rename device",
-                        tint = MaruTextMuted,
+                        tint = if (enabled) MaruTextMuted else MaruTextFaint,
                         modifier = Modifier.size(17.dp),
                     )
                 }
@@ -708,8 +745,9 @@ private fun AccessToggleButton(
 
 @Composable
 private fun BlockMacDialog(
+    enabled: Boolean,
     onDismiss: () -> Unit,
-    onBlockWifi: (String) -> Unit,
+    onBlockWifi: (String, String) -> Unit,
     onBlockNet: (String, String) -> Unit,
 ) {
     var mac by remember { mutableStateOf("") }
@@ -747,7 +785,7 @@ private fun BlockMacDialog(
                     text = "Block Net",
                     border = MaruWarnBorder,
                     contentColor = MaruWarn,
-                    enabled = mac.isNotBlank(),
+                    enabled = enabled && mac.isNotBlank(),
                     onClick = { onBlockNet(mac, label) },
                 )
             }
@@ -756,8 +794,8 @@ private fun BlockMacDialog(
             MaruPrimaryButton(
                 text = "Block WiFi",
                 containerColor = MaruDangerSolid,
-                enabled = mac.isNotBlank(),
-                onClick = { onBlockWifi(mac) },
+                enabled = enabled && mac.isNotBlank(),
+                onClick = { onBlockWifi(mac, label) },
             )
         },
     )
@@ -779,7 +817,13 @@ private fun LoginScreen(
     ) {
         GlassCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                SectionLabel(title = "Router Login", accent = MaruAccent)
+                SectionLabel(
+                    title = "Router Login",
+                    accent = MaruAccent,
+                    trailing = if (state.connected) {
+                        { TagLabel("CONNECTED", color = MaruSuccess, border = MaruSuccessBorder) }
+                    } else null,
+                )
 
                 val err = state.errorText
                 if (err != null) {
