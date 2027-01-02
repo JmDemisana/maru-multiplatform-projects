@@ -1,0 +1,157 @@
+name: Nanami Review Rotator
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/nanami-review/**"
+      - "NANAMI_REVIEW_RELEASE"
+      - "build-logic/**"
+      - "gradle/**"
+      - "build.gradle.kts"
+      - "gradle.properties"
+      - "gradlew"
+      - "settings.gradle.kts"
+      - ".github/workflows/nanami-review-rotator.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nanami-review-rotator
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Check the rolling tag
+        run: |
+          if git show-ref --verify --quiet refs/tags/nanami-review-rotator &&
+             ! git merge-base --is-ancestor refs/tags/nanami-review-rotator HEAD; then
+            echo "::error::This run is older than the published Rotator. Run the workflow from main."
+            exit 1
+          fi
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: gradle
+
+      - name: Prepare Android SDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || find "$SDK" -name sdkmanager -type f -print -quit)"
+          yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK" "platforms;android-36" "build-tools;36.1.0" > /dev/null
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+      - name: Resolve Rotator version
+        run: |
+          set -euo pipefail
+          CUR_REL=$(tr -d '[:space:]' < NANAMI_REVIEW_RELEASE 2>/dev/null || echo "1")
+          NEXT_REL=$((10#$CUR_REL))
+          PREV_VER=$(curl -sSL --fail "https://github.com/$GITHUB_REPOSITORY/releases/download/nanami-review-rotator/update.json" 2>/dev/null | jq -r '.versionName // ""' || true)
+          SEQ=1
+          if [[ "$PREV_VER" =~ ^${NEXT_REL}-rotator\.([0-9]+)$ ]]; then
+            SEQ=$((10#${BASH_REMATCH[1]} + 1))
+          fi
+          SEQ_PAD=$(printf '%02d' "$SEQ")
+          VERSION_NAME="${NEXT_REL}-rotator.${SEQ_PAD}"
+          ROTATOR_LABEL="Rotator ${NEXT_REL}-${SEQ_PAD}"
+          VERSION_CODE=$((NEXT_REL * 1000))
+          echo "NANAMI_REVIEW_VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "NANAMI_REVIEW_VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+          echo "ROTATOR_LABEL=$ROTATOR_LABEL" >> "$GITHUB_ENV"
+          echo "Building Nanami Review $ROTATOR_LABEL (versionName=$VERSION_NAME, code=$VERSION_CODE)"
+
+      - name: Prepare signing key
+        env:
+          NANAMI_REVIEW_KEYSTORE_B64: ${{ secrets.NANAMI_REVIEW_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NANAMI_REVIEW_KEYSTORE_B64:-}" ]; then
+            echo "::error::Missing NANAMI_REVIEW_KEYSTORE_B64 repository secret."
+            exit 1
+          fi
+          mkdir -p apps/nanami-review/keystore
+          printf '%s' "$NANAMI_REVIEW_KEYSTORE_B64" | base64 --decode > apps/nanami-review/keystore/nanami-review-release.jks
+          cat > apps/nanami-review/keystore.properties <<'EOF'
+          storeFile=keystore/nanami-review-release.jks
+          storePassword=nanami-review-release
+          keyAlias=nanami-review
+          keyPassword=nanami-review-release
+          EOF
+
+      - name: Test and build Nanami Review Rotator APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :apps:nanami-review:testDebugUnitTest :apps:nanami-review:assembleRelease --console=plain
+
+      - name: Verify and stage APK
+        run: |
+          APK=$(find apps/nanami-review/build/outputs/apk/release -name '*.apk' -print -quit)
+          test -f "$APK"
+          "$ANDROID_HOME/build-tools/36.1.0/apksigner" verify --print-certs "$APK"
+          mkdir -p out
+          cp "$APK" out/nanami-review-rotator.apk
+          (cd out && sha256sum nanami-review-rotator.apk > SHA256SUMS.txt)
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          apk = Path('out/nanami-review-rotator.apk')
+          digest = Path('out/SHA256SUMS.txt').read_text().split()[0]
+          Path('out/update.json').write_text(json.dumps({
+              'versionName': os.environ['NANAMI_REVIEW_VERSION_NAME'],
+              'displayLabel': os.environ['ROTATOR_LABEL'],
+              'versionCode': int(os.environ['NANAMI_REVIEW_VERSION_CODE']),
+              'sha256': digest,
+              'apkSize': apk.stat().st_size,
+          }) + '\n')
+          PY
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nanami-review-rotator-${{ env.NANAMI_REVIEW_VERSION_NAME }}
+          path: out/*
+          if-no-files-found: error
+
+      - name: Update rolling Rotator prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: nanami-review-rotator
+          target_commitish: ${{ github.sha }}
+          name: Nanami Review Rotator (${{ env.ROTATOR_LABEL }})
+          draft: false
+          prerelease: true
+          make_latest: "false"
+          fail_on_unmatched_files: true
+          files: |
+            out/nanami-review-rotator.apk
+            out/SHA256SUMS.txt
+            out/update.json
+          body: |
+            Rolling development build for **Nanami Review** Android (**${{ env.ROTATOR_LABEL }}**, `${{ env.NANAMI_REVIEW_VERSION_NAME }}`).
+
+            Duolingo-style daily adaptive reviewer (SM-2 spaced repetition, PE 4 Electronics + Padayon built-in curriculum, offline Markdown/CSV/JSON parser, hybrid Nanami AI multimodal PDF/image ingestion).
+
+            [GitHub Actions run ${{ github.run_id }}](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}) built and tested commit `${{ github.sha }}`.
+
+      - name: Point rolling tag at published commit
+        run: git push origin "+HEAD:refs/tags/nanami-review-rotator"

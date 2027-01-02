@@ -43,6 +43,8 @@ includeIfPresent(":apps:maru-study")
 includeIfPresent(":apps:maru-cam")
 includeIfPresent(":apps:dito-wireless")
 includeIfPresent(":apps:nanami-launcher")
+includeIfPresent(":apps:nanami-review")
+includeIfPresent(":apps:nanami-review-desktop")
 
 
 // Shared libraries
