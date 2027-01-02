@@ -46,18 +46,18 @@ object NanamiAiIngestionClient {
                       "exercises": [
                         {
                           "type": "MCQ | FILL_IN | MATCH_PAIRS | TRAP_SPOTTER | FLASHCARD",
-                          "prompt": "Clear problem or question in plain ASCII math (e.g. Vth = 12 V, sqrt(3), x^2)",
+                          "prompt": "Clear question using LaTeX math like $V_{\\text{th}} = 12\\text{ V}$ or $$f_r = \\frac{1}{2\\pi\\sqrt{LC}}$$",
                           "options": ["A text", "B text", "C text", "D text"],
                           "correctIndex": 0,
                           "acceptedAnswers": ["42", "42 ohm"],
                           "unitHint": "Ohms",
                           "pairs": [{"left": "Term", "right": "Formula or meaning"}],
                           "isTrapStatement": true,
-                          "trapFix": "Why it is a trap and the exact right rule",
-                          "backAnswer": "Concise flashcard answer",
-                          "explanation": "Step-by-step verified solution",
-                          "mentalModel": "One-sentence intuitive systems-engineering analogy",
-                          "formulaHint": "Core formula used",
+                          "trapFix": "Why it is a trap + textbook equation in $$...$$",
+                          "backAnswer": "Concise answer with display math in $$...$$",
+                          "explanation": "Step-by-step verified solution putting each equation step in its own $$...$$ display block",
+                          "mentalModel": "One-sentence intuitive engineering analogy",
+                          "formulaHint": "LaTeX formula without $ delimiters (e.g. \\frac{V_{\\text{th}}^2}{4 R_{\\text{th}}})",
                           "topicTag": "Short tag"
                         }
                       ]
@@ -66,7 +66,7 @@ object NanamiAiIngestionClient {
                 }
               ],
               "formulas": [
-                {"unitTag": "Unit 1", "title": "Formula name", "equation": "Plain ASCII formula", "note": "When to use it"}
+                {"unitTag": "Unit 1", "title": "Formula name", "equation": "Clean LaTeX using \\frac{a}{b}, \\sqrt{x}, Greek letters (separate multiple equations with \\n)", "note": "When to use it"}
               ],
               "traps": [
                 {"title": "Trap title", "mistake": "Common error", "fix": "How to avoid it"}
@@ -78,7 +78,7 @@ object NanamiAiIngestionClient {
         appendLine("1. Create 1 to 2 Units with 2 to 4 Lessons total, and 4 to 5 varied exercises per lesson (mix MCQ, FILL_IN, MATCH_PAIRS, TRAP_SPOTTER, FLASHCARD).")
         appendLine("2. Verify every numerical calculation carefully before writing the answer.")
         appendLine("3. Extract 4 to 10 key formulas and 3 to 5 common exam traps directly from the pages.")
-        appendLine("4. Use plain ASCII math symbols (ohm, uF, sqrt(), ^2, pi) without raw LaTeX backslashes.")
+        appendLine("4. Use textbook LaTeX math (\\frac{a}{b}, \\sqrt{x}, subscripts/superscripts, Greek letters). Put multi-step equations in $$...$$ display blocks, never cramped inline ASCII.")
         if (!extraText.isNullOrBlank()) {
             appendLine("\n--- SOURCE TEXT ---")
             appendLine(extraText.take(24_000))

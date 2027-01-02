@@ -13,14 +13,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
@@ -37,7 +33,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -54,6 +49,7 @@ fun LibraryAndImportScreen(
 ) {
     val scope = rememberCoroutineScope()
     var pickedFile by remember { mutableStateOf<PickedStudyFile?>(null) }
+    var detectedPdfHasText by remember { mutableStateOf(false) }
     var customCourseTitle by remember { mutableStateOf("") }
     var pdfStartPage by remember { mutableStateOf("1") }
     var pdfEndPage by remember { mutableStateOf("6") }
@@ -63,6 +59,96 @@ fun LibraryAndImportScreen(
 
     val customCourses = courses.filterNot { it.builtIn }
 
+    fun runOfflineImport(pf: PickedStudyFile) {
+        scope.launch {
+            busyMessage = "Building lessons offline..."
+            val isPdf = pf.extension.equals("pdf", ignoreCase = true)
+            val rawText = if (isPdf) platform.extractPdfText(pf) else pf.textContent.orEmpty()
+            if (rawText.isBlank()) {
+                busyMessage = null
+                statusBanner = false to "This PDF is image-scanned (no selectable text). Tap 'Generate Lessons with Nanami AI' instead."
+                return@launch
+            }
+            val res = LocalStudyParser.parseFile(pf.name, pf.extension, rawText, customCourseTitle.trim())
+            busyMessage = null
+            res.onSuccess { course ->
+                val saved = repository.addOrAppendCourse(course, appendTargetId)
+                statusBanner = true to "Done! Created ${course.allExercises().size} exercises in '${saved.title}'. Tap it below to study."
+                platform.showToast("Imported ${course.allExercises().size} exercises!")
+            }.onFailure { err ->
+                statusBanner = false to (err.message ?: "Local import could not find structured notes. Try Nanami AI instead.")
+            }
+        }
+    }
+
+    fun runAiImport(pf: PickedStudyFile) {
+        scope.launch {
+            val ext = pf.extension.lowercase()
+            val isPdf = ext == "pdf"
+            val isImage = ext in setOf("png", "jpg", "jpeg", "webp")
+
+            busyMessage = "Preparing file..."
+            val pageImages: List<RenderedPageImage>
+            val pageLabel: String
+            var textExtra: String? = pf.textContent
+
+            if (isPdf) {
+                val start = (pdfStartPage.toIntOrNull() ?: 1).coerceAtLeast(1)
+                val maxP = pf.pageCount.coerceAtLeast(start)
+                val end = (pdfEndPage.toIntOrNull() ?: start).coerceIn(start, (start + 9).coerceAtMost(maxP))
+                pageLabel = "Pages $start to $end"
+                busyMessage = "Rendering PDF pages $start to $end..."
+                val rast = platform.rasterizePdfPages(pf, start, end)
+                if (rast.isFailure) {
+                    busyMessage = null
+                    statusBanner = false to "Could not read PDF pages: ${rast.exceptionOrNull()?.message}"
+                    return@launch
+                }
+                pageImages = rast.getOrThrow()
+                textExtra = if (detectedPdfHasText) platform.extractPdfText(pf).takeIf { it.length > 100 } else null
+            } else if (isImage) {
+                pageLabel = "Photo Note"
+                val prep = platform.prepareImageAttachment(pf)
+                if (prep.isFailure) {
+                    busyMessage = null
+                    statusBanner = false to "Could not read photo: ${prep.exceptionOrNull()?.message}"
+                    return@launch
+                }
+                pageImages = listOf(prep.getOrThrow())
+                textExtra = null
+            } else {
+                pageLabel = "Full Notes"
+                pageImages = emptyList()
+            }
+
+            val res = NanamiAiIngestionClient.ingestToCourse(
+                courseTitle = customCourseTitle.ifBlank { pf.name },
+                sourceName = pf.name,
+                pageLabel = pageLabel,
+                textContent = textExtra,
+                pageImages = pageImages,
+                settings = settings,
+                onStatus = { msg -> busyMessage = msg }
+            )
+            busyMessage = null
+            res.onSuccess { course ->
+                val saved = repository.addOrAppendCourse(course, appendTargetId)
+                statusBanner = true to "Ready! Nanami AI created ${course.allExercises().size} textbook drills and ${course.formulas.size} formulas in '${saved.title}'."
+                platform.showToast("Deck ready: ${saved.title}")
+                if (isPdf && pf.pageCount > 0) {
+                    val prevEnd = pdfEndPage.toIntOrNull() ?: 6
+                    if (prevEnd < pf.pageCount) {
+                        pdfStartPage = (prevEnd + 1).toString()
+                        pdfEndPage = (prevEnd + 6).coerceAtMost(pf.pageCount).toString()
+                        appendTargetId = saved.id
+                    }
+                }
+            }.onFailure { err ->
+                statusBanner = false to (err.message ?: "AI import failed. Check internet connection and try a 4-page batch.")
+            }
+        }
+    }
+
     LazyColumn(
         Modifier
             .fillMaxSize()
@@ -71,7 +157,7 @@ fun LibraryAndImportScreen(
     ) {
         item { Spacer(Modifier.height(4.dp)) }
 
-        // Hybrid Importer Card
+        // Step-by-Step Guided File Importer
         item {
             Surface(
                 shape = ReviewShape,
@@ -80,9 +166,9 @@ fun LibraryAndImportScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("ADD YOUR OWN FILES (HYBRID INGESTION)", color = ReviewAccentText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                    Text("ADD YOUR OWN FILES", color = ReviewAccentText, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
                     Text(
-                        "Import Markdown (.md), TXT, CSV, JSON courses 100% offline, OR ingest scanned PDFs (like ELEX-Proj.-Padayon.pdf) and lecture photos via Nanami AI into adaptive lessons.",
+                        "Step 1: Pick any study file (.md, .pdf, .csv, .txt, or photo). Nanami Review auto-detects whether to import instantly offline or read scanned pages with AI.",
                         color = ReviewTextMuted,
                         fontSize = 12.5.sp,
                         lineHeight = 18.sp
@@ -90,19 +176,31 @@ fun LibraryAndImportScreen(
 
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         ReviewPrimaryButton(
-                            text = "Pick File (.md / .pdf / .png / .csv)",
+                            text = "Choose Study File",
                             enabled = busyMessage == null,
                             onClick = {
                                 scope.launch {
                                     val picked = platform.pickStudyFile()
                                     if (picked != null) {
                                         pickedFile = picked
+                                        appendTargetId = null
                                         customCourseTitle = picked.name.substringBeforeLast('.').replace('_', ' ').replace('-', ' ')
-                                        if (picked.pageCount > 0) {
+                                        if (picked.extension.equals("pdf", ignoreCase = true)) {
                                             pdfStartPage = "1"
                                             pdfEndPage = picked.pageCount.coerceAtMost(6).toString()
+                                            busyMessage = "Checking PDF type..."
+                                            val sample = platform.extractPdfText(picked)
+                                            detectedPdfHasText = sample.length > 150
+                                            busyMessage = null
+                                            statusBanner = true to if (detectedPdfHasText) {
+                                                "Text PDF loaded (${picked.pageCount} pages). Ready for instant offline or AI import."
+                                            } else {
+                                                "Scanned PDF detected (${picked.pageCount} pages). Nanami AI will read pages visually in 6-page batches."
+                                            }
+                                        } else {
+                                            detectedPdfHasText = false
+                                            statusBanner = true to "Loaded ${picked.name}."
                                         }
-                                        statusBanner = true to "Loaded ${picked.name}" + if (picked.pageCount > 0) " (${picked.pageCount} pages)" else ""
                                     }
                                 }
                             },
@@ -114,7 +212,7 @@ fun LibraryAndImportScreen(
                                 enabled = busyMessage == null,
                                 onClick = {
                                     scope.launch {
-                                        busyMessage = "Scanning folder..."
+                                        busyMessage = "Importing folder..."
                                         val files = platform.pickStudyFolderFiles()
                                         if (files.isEmpty()) {
                                             busyMessage = null
@@ -134,10 +232,10 @@ fun LibraryAndImportScreen(
                                         }
                                         busyMessage = null
                                         if (targetId != null) {
-                                            statusBanner = true to "Imported ${files.size} file(s) ($totalAdded exercises) offline!"
-                                            platform.showToast("Folder imported ($totalAdded exercises)")
+                                            statusBanner = true to "Imported ${files.size} file(s) with $totalAdded textbook drills!"
+                                            platform.showToast("Folder imported ($totalAdded drills)")
                                         } else {
-                                            statusBanner = false to "No parseable .md/.txt/.csv/.json files found in that folder."
+                                            statusBanner = false to "No readable .md, .txt, .csv, or .json files found in that folder."
                                         }
                                     }
                                 }
@@ -150,19 +248,28 @@ fun LibraryAndImportScreen(
                         val ext = pf.extension.lowercase()
                         val isPdf = ext == "pdf"
                         val isImage = ext in setOf("png", "jpg", "jpeg", "webp")
+                        val recommendAi = isImage || (isPdf && !detectedPdfHasText)
 
                         Box(Modifier.fillMaxWidth().background(ReviewPanelDeep).border(1.dp, ReviewBorder).padding(12.dp)) {
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                    Text(pf.name, color = ReviewTextStrong, fontWeight = FontWeight.Bold, fontSize = 13.5.sp, modifier = Modifier.weight(1f))
-                                    ReviewTag(if (isPdf) "PDF ${pf.pageCount}p" else ext.uppercase(), color = ReviewPurple)
+                                    Text("Step 2: ${pf.name}", color = ReviewTextStrong, fontWeight = FontWeight.Bold, fontSize = 13.5.sp, modifier = Modifier.weight(1f))
+                                    ReviewTag(
+                                        text = when {
+                                            isPdf && !detectedPdfHasText -> "SCANNED PDF (${pf.pageCount}p)"
+                                            isPdf -> "TEXT PDF (${pf.pageCount}p)"
+                                            isImage -> "PHOTO"
+                                            else -> "OFFLINE READY"
+                                        },
+                                        color = if (recommendAi) ReviewPurple else ReviewSuccess
+                                    )
                                 }
 
                                 OutlinedTextField(
                                     value = customCourseTitle,
                                     onValueChange = { customCourseTitle = it },
                                     singleLine = true,
-                                    label = { Text("Course / Deck Title") },
+                                    label = { Text("Deck Name") },
                                     colors = OutlinedTextFieldDefaults.colors(
                                         focusedBorderColor = ReviewAccent,
                                         unfocusedBorderColor = ReviewBorder,
@@ -175,17 +282,13 @@ fun LibraryAndImportScreen(
                                 )
 
                                 if (isPdf) {
-                                    Text(
-                                        "Scanned PDF Page Chunk (recommended 4 to 8 pages per AI pass for crisp accuracy):",
-                                        color = ReviewTextMuted,
-                                        fontSize = 12.sp
-                                    )
+                                    Text("Pick a 4 to 6 page batch (after importing, this auto-advances to the next pages):", color = ReviewTextMuted, fontSize = 12.sp)
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         OutlinedTextField(
                                             value = pdfStartPage,
                                             onValueChange = { pdfStartPage = it.filter(Char::isDigit) },
                                             singleLine = true,
-                                            label = { Text("Start Page") },
+                                            label = { Text("From Page") },
                                             colors = OutlinedTextFieldDefaults.colors(
                                                 focusedBorderColor = ReviewAccent,
                                                 unfocusedBorderColor = ReviewBorder,
@@ -198,7 +301,7 @@ fun LibraryAndImportScreen(
                                             value = pdfEndPage,
                                             onValueChange = { pdfEndPage = it.filter(Char::isDigit) },
                                             singleLine = true,
-                                            label = { Text("End Page (max ${pf.pageCount.coerceAtLeast(1)})") },
+                                            label = { Text("To Page (max ${pf.pageCount.coerceAtLeast(1)})") },
                                             colors = OutlinedTextFieldDefaults.colors(
                                                 focusedBorderColor = ReviewAccent,
                                                 unfocusedBorderColor = ReviewBorder,
@@ -210,123 +313,41 @@ fun LibraryAndImportScreen(
                                     }
                                 }
 
-                                // Optional: Append to an existing custom course (great for ingesting multi-part PDFs like Padayon!)
                                 if (customCourses.isNotEmpty()) {
-                                    Row(
-                                        Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Text("Target:", color = ReviewTextMuted, fontSize = 12.sp)
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text("Save into:", color = ReviewTextMuted, fontSize = 12.sp)
                                         ReviewSecondaryButton(
-                                            text = if (appendTargetId == null) "New Course" else "Append -> ${customCourses.firstOrNull { it.id == appendTargetId }?.title?.take(18) ?: "Deck"}",
+                                            text = if (appendTargetId == null) "Brand New Course" else "Add to: ${customCourses.firstOrNull { it.id == appendTargetId }?.title?.take(20) ?: "Course"}",
                                             onClick = {
                                                 val ids = listOf<String?>(null) + customCourses.map { it.id }
-                                                val nextIdx = (ids.indexOf(appendTargetId) + 1) % ids.size
-                                                appendTargetId = ids[nextIdx]
+                                                appendTargetId = ids[(ids.indexOf(appendTargetId) + 1) % ids.size]
                                             }
                                         )
                                     }
                                 }
 
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    if (!isImage) {
-                                        ReviewSecondaryButton(
-                                            text = "Parse Offline (Fast)",
+                                // Smart Primary Button based on file type (zero guesswork!)
+                                if (recommendAi) {
+                                    ReviewPrimaryButton(
+                                        text = if (isPdf) "Generate Lessons (Pages $pdfStartPage-$pdfEndPage via AI)" else "Generate Lessons from Photo (AI)",
+                                        enabled = busyMessage == null,
+                                        onClick = { runAiImport(pf) },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        ReviewPrimaryButton(
+                                            text = "Import Instantly (Offline)",
                                             enabled = busyMessage == null,
-                                            onClick = {
-                                                scope.launch {
-                                                    busyMessage = "Parsing locally..."
-                                                    val rawText = if (isPdf) platform.extractPdfText(pf) else pf.textContent.orEmpty()
-                                                    if (rawText.isBlank()) {
-                                                        busyMessage = null
-                                                        statusBanner = false to "No selectable text found (this PDF looks scanned!). Click 'Ingest with Nanami AI' instead."
-                                                        return@launch
-                                                    }
-                                                    val res = LocalStudyParser.parseFile(pf.name, pf.extension, rawText, customCourseTitle.trim())
-                                                    busyMessage = null
-                                                    res.onSuccess { course ->
-                                                        val saved = repository.addOrAppendCourse(course, appendTargetId)
-                                                        statusBanner = true to "Offline import complete: ${course.allExercises().size} exercises added to ${saved.title}!"
-                                                        platform.showToast("Added ${course.allExercises().size} exercises")
-                                                    }.onFailure { err ->
-                                                        statusBanner = false to (err.message ?: "Local parse failed.")
-                                                    }
-                                                }
-                                            },
+                                            onClick = { runOfflineImport(pf) },
                                             modifier = Modifier.weight(1f)
                                         )
+                                        ReviewSecondaryButton(
+                                            text = "Use Nanami AI",
+                                            enabled = busyMessage == null,
+                                            onClick = { runAiImport(pf) }
+                                        )
                                     }
-
-                                    ReviewPrimaryButton(
-                                        text = "Ingest with Nanami AI",
-                                        enabled = busyMessage == null,
-                                        onClick = {
-                                            scope.launch {
-                                                busyMessage = "Preparing document pages..."
-                                                val pageImages: List<RenderedPageImage>
-                                                val pageLabel: String
-                                                var textExtra: String? = pf.textContent
-
-                                                if (isPdf) {
-                                                    val start = (pdfStartPage.toIntOrNull() ?: 1).coerceAtLeast(1)
-                                                    val maxP = pf.pageCount.coerceAtLeast(start)
-                                                    val end = (pdfEndPage.toIntOrNull() ?: start).coerceIn(start, (start + 9).coerceAtMost(maxP))
-                                                    pageLabel = "Pages $start to $end"
-                                                    busyMessage = "Rasterizing PDF pages $start..$end..."
-                                                    val rast = platform.rasterizePdfPages(pf, start, end)
-                                                    if (rast.isFailure) {
-                                                        busyMessage = null
-                                                        statusBanner = false to "PDF render failed: ${rast.exceptionOrNull()?.message}"
-                                                        return@launch
-                                                    }
-                                                    pageImages = rast.getOrThrow()
-                                                    textExtra = platform.extractPdfText(pf).takeIf { it.length > 100 }
-                                                } else if (isImage) {
-                                                    pageLabel = "Image Note"
-                                                    val prep = platform.prepareImageAttachment(pf)
-                                                    if (prep.isFailure) {
-                                                        busyMessage = null
-                                                        statusBanner = false to "Image prep failed: ${prep.exceptionOrNull()?.message}"
-                                                        return@launch
-                                                    }
-                                                    pageImages = listOf(prep.getOrThrow())
-                                                    textExtra = null
-                                                } else {
-                                                    pageLabel = "Full Document"
-                                                    pageImages = emptyList()
-                                                }
-
-                                                val res = NanamiAiIngestionClient.ingestToCourse(
-                                                    courseTitle = customCourseTitle.ifBlank { pf.name },
-                                                    sourceName = pf.name,
-                                                    pageLabel = pageLabel,
-                                                    textContent = textExtra,
-                                                    pageImages = pageImages,
-                                                    settings = settings,
-                                                    onStatus = { msg -> busyMessage = msg }
-                                                )
-                                                busyMessage = null
-                                                res.onSuccess { course ->
-                                                    val saved = repository.addOrAppendCourse(course, appendTargetId)
-                                                    statusBanner = true to "Nanami AI generated ${course.allExercises().size} exercises, ${course.formulas.size} formulas, and ${course.traps.size} traps!"
-                                                    platform.showToast("Deck ready: ${saved.title}")
-                                                    // Auto-advance page range for smooth next batch of scanned PDF!
-                                                    if (isPdf && pf.pageCount > 0) {
-                                                        val prevEnd = pdfEndPage.toIntOrNull() ?: 6
-                                                        if (prevEnd < pf.pageCount) {
-                                                            pdfStartPage = (prevEnd + 1).toString()
-                                                            pdfEndPage = (prevEnd + 6).coerceAtMost(pf.pageCount).toString()
-                                                            appendTargetId = saved.id
-                                                        }
-                                                    }
-                                                }.onFailure { err ->
-                                                    statusBanner = false to (err.message ?: "AI ingestion failed.")
-                                                }
-                                            }
-                                        },
-                                        modifier = Modifier.weight(1f)
-                                    )
                                 }
                             }
                         }
@@ -349,66 +370,9 @@ fun LibraryAndImportScreen(
             }
         }
 
-        // Backup & Transfer Card (Phone <-> Desktop offline JSON transfer)
-        item {
-            Surface(
-                shape = ReviewShape,
-                color = ReviewPanel,
-                border = BorderStroke(1.dp, ReviewBorder),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("BACKUP & TRANSFER (PHONE <-> PC)", color = ReviewPurple, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-                    Text(
-                        "Export your XP, streak, SM-2 card schedules, and all imported courses to a single JSON file to move cleanly between Android and Windows.",
-                        color = ReviewTextMuted,
-                        fontSize = 12.sp
-                    )
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ReviewSecondaryButton(
-                            text = "Export JSON Backup",
-                            onClick = {
-                                scope.launch {
-                                    val json = repository.exportBackupJson()
-                                    val fname = "nanami-review-backup-${AdaptiveEngine.currentEpochDay()}.json"
-                                    platform.exportBackupJson(fname, json).onSuccess { where ->
-                                        statusBanner = true to "Backup saved to: $where"
-                                        platform.showToast("Backup exported!")
-                                    }.onFailure { err ->
-                                        statusBanner = false to "Export failed: ${err.message}"
-                                    }
-                                }
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                        ReviewSecondaryButton(
-                            text = "Restore JSON Backup",
-                            onClick = {
-                                scope.launch {
-                                    platform.importBackupJson().onSuccess { raw ->
-                                        if (raw != null) {
-                                            repository.importBackupJson(raw).onSuccess { msg ->
-                                                statusBanner = true to msg
-                                                platform.showToast("Backup restored!")
-                                            }.onFailure { err ->
-                                                statusBanner = false to "Restore failed: ${err.message}"
-                                            }
-                                        }
-                                    }.onFailure { err ->
-                                        statusBanner = false to "Picker failed: ${err.message}"
-                                    }
-                                }
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
-        }
-
         // Installed Courses List
         item {
-            Text("YOUR COURSES (${courses.size})", color = ReviewAccentText, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+            Text("YOUR COURSES (${courses.size}) — TAP TO STUDY", color = ReviewAccentText, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
         }
         items(courses, key = { it.id }) { course ->
             val isActive = course.id == activeCourseId
@@ -458,6 +422,8 @@ fun SettingsAndUpdatesScreen(
 ) {
     val scope = rememberCoroutineScope()
     var apiKeyInput by remember(settings.aiApiKey) { mutableStateOf(settings.aiApiKey) }
+    var showAdvancedAi by remember { mutableStateOf(settings.aiUseProEndpoint) }
+    var backupStatus by remember { mutableStateOf<String?>(null) }
     var updateInfo by remember { mutableStateOf<NanamiReviewUpdate?>(null) }
     var updateStatus by remember { mutableStateOf<String?>(null) }
     var downloadProgress by remember { mutableFloatStateOf(0f) }
@@ -471,12 +437,11 @@ fun SettingsAndUpdatesScreen(
     ) {
         item { Spacer(Modifier.height(4.dp)) }
 
-        // Daily Goal & Learning Preferences
+        // Study Preferences
         item {
             Surface(shape = ReviewShape, color = ReviewPanel, border = BorderStroke(1.dp, ReviewBorder), modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("DAILY STUDY HABITS", color = ReviewAccentText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-                    Text("Daily XP Goal (${settings.dailyGoalXp} XP/day):", color = ReviewTextStrong, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text("DAILY STUDY GOAL", color = ReviewAccentText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf(30 to "Casual", 50 to "Regular", 80 to "Board Grind", 120 to "Intense").forEach { (goal, label) ->
                             val active = settings.dailyGoalXp == goal
@@ -489,7 +454,7 @@ fun SettingsAndUpdatesScreen(
                                     .clickable { repository.updateSettings { it.copy(dailyGoalXp = goal) } }
                             ) {
                                 Column(Modifier.padding(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Text("$goal", color = if (active) ReviewAccentText else ReviewTextStrong, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                    Text("$goal XP", color = if (active) ReviewAccentText else ReviewTextStrong, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
                                     Text(label, color = ReviewTextMuted, fontSize = 10.5.sp)
                                 }
                             }
@@ -498,8 +463,8 @@ fun SettingsAndUpdatesScreen(
 
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("Chibi Nami Reactions", color = ReviewTextStrong, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                            Text("Show expressive Nanami coaching banners on streaks and lessons", color = ReviewTextMuted, fontSize = 11.5.sp)
+                            Text("Chibi Nami Coaching", color = ReviewTextStrong, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Show playful Nanami reactions during lessons and streaks", color = ReviewTextMuted, fontSize = 11.5.sp)
                         }
                         Switch(
                             checked = settings.chibiReactionsEnabled,
@@ -509,8 +474,8 @@ fun SettingsAndUpdatesScreen(
 
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("Always Show Mental Models", color = ReviewTextStrong, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                            Text("Display intuition analogies right under each answer explanation", color = ReviewTextMuted, fontSize = 11.5.sp)
+                            Text("Show Intuition Tips", color = ReviewTextStrong, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Include quick mental-model analogies under every solution", color = ReviewTextMuted, fontSize = 11.5.sp)
                         }
                         Switch(
                             checked = settings.showMentalModelsByDefault,
@@ -521,56 +486,66 @@ fun SettingsAndUpdatesScreen(
             }
         }
 
-        // Hybrid AI Ingestion Config
+        // Phone <-> PC Backup & Transfer
         item {
             Surface(shape = ReviewShape, color = ReviewPanel, border = BorderStroke(1.dp, ReviewBorder), modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("NANAMI AI INGESTION ENGINE", color = ReviewPurple, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                    Text("BACKUP & TRANSFER (PHONE <-> PC)", color = ReviewPurple, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
                     Text(
-                        "Default mode works immediately with zero API key via nanami-ai.pages.dev. Optionally enable Pro Gateway with an nmn_... key for heavy multi-page PDF batches.",
+                        "Export your XP, streak, review schedule, and custom decks to one JSON file to move cleanly between Android and Windows.",
                         color = ReviewTextMuted,
                         fontSize = 12.sp
                     )
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("Use /api/v1 Gateway with nmn_ Key", color = ReviewTextStrong, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        Switch(
-                            checked = settings.aiUseProEndpoint,
-                            onCheckedChange = { checked -> repository.updateSettings { it.copy(aiUseProEndpoint = checked) } }
-                        )
-                    }
-                    if (settings.aiUseProEndpoint) {
-                        OutlinedTextField(
-                            value = apiKeyInput,
-                            onValueChange = { apiKeyInput = it },
-                            singleLine = true,
-                            label = { Text("Nanami Gateway API Key (nmn_...)") },
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = ReviewAccent,
-                                unfocusedBorderColor = ReviewBorder,
-                                focusedTextColor = ReviewTextStrong,
-                                unfocusedTextColor = ReviewTextStrong
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        ReviewPrimaryButton(
-                            text = "Save API Key",
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ReviewSecondaryButton(
+                            text = "Export Backup JSON",
                             onClick = {
-                                repository.updateSettings { it.copy(aiApiKey = apiKeyInput.trim()) }
-                                platform.showToast("API key saved locally")
-                            }
+                                scope.launch {
+                                    val json = repository.exportBackupJson()
+                                    val fname = "nanami-review-backup-${AdaptiveEngine.currentEpochDay()}.json"
+                                    platform.exportBackupJson(fname, json).onSuccess { where ->
+                                        backupStatus = "Saved backup to: $where"
+                                        platform.showToast("Backup exported!")
+                                    }.onFailure { err ->
+                                        backupStatus = "Export failed: ${err.message}"
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        ReviewSecondaryButton(
+                            text = "Restore Backup JSON",
+                            onClick = {
+                                scope.launch {
+                                    platform.importBackupJson().onSuccess { raw ->
+                                        if (raw != null) {
+                                            repository.importBackupJson(raw).onSuccess { msg ->
+                                                backupStatus = msg
+                                                platform.showToast("Backup restored!")
+                                            }.onFailure { err ->
+                                                backupStatus = "Restore failed: ${err.message}"
+                                            }
+                                        }
+                                    }.onFailure { err ->
+                                        backupStatus = "Picker failed: ${err.message}"
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
                         )
                     }
+                    backupStatus?.let { Text(it, color = ReviewSuccess, fontSize = 12.sp) }
                 }
             }
         }
 
-        // Dual-Channel App Updates (Option 1 Stable / Rotator)
+        // App Updates
         item {
             Surface(shape = ReviewShape, color = ReviewPanel, border = BorderStroke(1.dp, ReviewBorder), modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("APP UPDATES & BUILD INFO", color = ReviewSuccess, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                    Text("APP UPDATES", color = ReviewSuccess, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
                     Text(
-                        "Nanami Review ${NanamiReviewVersion.displayVersion(platform.appVersionName)} (code ${platform.appVersionCode}, ${if (platform.isDesktop) "Windows KMP" else "Android"})",
+                        "Nanami Review ${NanamiReviewVersion.displayVersion(platform.appVersionName)} (${if (platform.isDesktop) "Windows KMP" else "Android"})",
                         color = ReviewTextStrong,
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold
@@ -581,10 +556,10 @@ fun SettingsAndUpdatesScreen(
                             enabled = !downloading,
                             onClick = {
                                 scope.launch {
-                                    updateStatus = "Checking Stable release..."
+                                    updateStatus = "Checking Stable..."
                                     val found = runCatching { platform.checkStableUpdate() }.getOrNull()
                                     updateInfo = found
-                                    updateStatus = if (found != null) "Update available: ${found.displayLabel}" else "You are on the latest Stable release."
+                                    updateStatus = if (found != null) "Available: ${found.displayLabel}" else "Already on latest Stable."
                                 }
                             },
                             modifier = Modifier.weight(1f)
@@ -594,19 +569,18 @@ fun SettingsAndUpdatesScreen(
                             enabled = !downloading,
                             onClick = {
                                 scope.launch {
-                                    updateStatus = "Checking Rotator channel..."
+                                    updateStatus = "Checking Rotator..."
                                     val found = runCatching { platform.checkRotatorUpdate() }.getOrNull()
                                     updateInfo = found
-                                    updateStatus = if (found != null) "Rotator available: ${found.displayLabel}" else "You are on the latest Rotator build."
+                                    updateStatus = if (found != null) "Available: ${found.displayLabel}" else "Already on latest Rotator."
                                 }
                             },
                             modifier = Modifier.weight(1f)
                         )
                     }
-
                     updateInfo?.let { upd ->
                         ReviewPrimaryButton(
-                            text = if (downloading) "Downloading ${(downloadProgress * 100).toInt()}%..." else "Install ${upd.displayLabel} (SHA-256 Verified)",
+                            text = if (downloading) "Downloading ${(downloadProgress * 100).toInt()}%..." else "Install ${upd.displayLabel}",
                             enabled = !downloading,
                             color = ReviewSuccess,
                             onClick = {
@@ -620,8 +594,61 @@ fun SettingsAndUpdatesScreen(
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
-
                     updateStatus?.let { Text(it, color = ReviewTextMuted, fontSize = 12.sp) }
+                }
+            }
+        }
+
+        // Collapsible Optional AI Key Section
+        item {
+            Surface(shape = ReviewShape, color = ReviewPanel, border = BorderStroke(1.dp, ReviewBorder), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { showAdvancedAi = !showAdvancedAi },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Advanced: Nanami AI Gateway Key (Optional)", color = ReviewTextMuted, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text(if (showAdvancedAi) "Hide" else "Configure", color = ReviewAccentText, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                    if (showAdvancedAi) {
+                        Text(
+                            "PDF ingestion already works out of the box with no key. Turn this on only if you want to route through your personal nmn_... gateway key.",
+                            color = ReviewTextMuted,
+                            fontSize = 12.sp
+                        )
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("Use /api/v1 Gateway Key", color = ReviewTextStrong, fontSize = 13.sp)
+                            Switch(
+                                checked = settings.aiUseProEndpoint,
+                                onCheckedChange = { checked -> repository.updateSettings { it.copy(aiUseProEndpoint = checked) } }
+                            )
+                        }
+                        if (settings.aiUseProEndpoint) {
+                            OutlinedTextField(
+                                value = apiKeyInput,
+                                onValueChange = { apiKeyInput = it },
+                                singleLine = true,
+                                label = { Text("API Key (nmn_...)") },
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = ReviewAccent,
+                                    unfocusedBorderColor = ReviewBorder,
+                                    focusedTextColor = ReviewTextStrong,
+                                    unfocusedTextColor = ReviewTextStrong
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            ReviewPrimaryButton(
+                                text = "Save Key",
+                                onClick = {
+                                    repository.updateSettings { it.copy(aiApiKey = apiKeyInput.trim()) }
+                                    platform.showToast("API key saved")
+                                }
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -636,7 +663,7 @@ fun SettingsAndUpdatesScreen(
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text("Reset Progress & Streak", color = ReviewDanger, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                        Text("Clears XP, streak, and SM-2 card schedules (keeps custom courses).", color = ReviewTextMuted, fontSize = 11.5.sp)
+                        Text("Clears XP and review history while keeping your imported courses.", color = ReviewTextMuted, fontSize = 11.5.sp)
                     }
                     ReviewSecondaryButton(
                         text = "Reset",

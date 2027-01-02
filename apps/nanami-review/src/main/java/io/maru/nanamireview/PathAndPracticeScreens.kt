@@ -20,12 +20,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -56,17 +57,23 @@ fun SkillPathScreen(
     val dueCount = remember(activeCourse.id, progress.sm2States) {
         AdaptiveEngine.countDueCards(activeCourse, progress)
     }
+    val allLessons = remember(activeCourse.id) { activeCourse.allLessons() }
+    val nextUpLesson = remember(allLessons, progress.completedLessonIds) {
+        allLessons.firstOrNull { it.id !in progress.completedLessonIds } ?: allLessons.firstOrNull()
+    }
     val dailyGoalFrac = (progress.dailyXpToday.toFloat() / progress.dailyGoalXp.coerceAtLeast(10).toFloat()).coerceIn(0f, 1f)
+    var showQuests by remember { mutableStateOf(false) }
+    val questsDone = progress.dailyQuests.count { it.completed }
 
     LazyColumn(
         Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item { Spacer(Modifier.height(4.dp)) }
 
-        // Course switcher strip when multiple courses exist
+        // Course switcher (only shown if custom courses exist)
         if (courses.size > 1) {
             item {
                 Row(
@@ -88,7 +95,7 @@ fun SkillPathScreen(
                                 color = if (active) ReviewAccentText else ReviewTextMuted,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                             )
                         }
                     }
@@ -96,31 +103,7 @@ fun SkillPathScreen(
             }
         }
 
-        // Top Metrics Row
-        item {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                ReviewStatTile(
-                    label = "Streak",
-                    value = "${progress.streakDays}d (${progress.streakFreezes} freeze)",
-                    accent = ReviewWarning,
-                    modifier = Modifier.weight(1f)
-                )
-                ReviewStatTile(
-                    label = "Daily XP",
-                    value = "${progress.dailyXpToday} / ${progress.dailyGoalXp}",
-                    accent = if (dailyGoalFrac >= 1f) ReviewSuccess else ReviewAccentText,
-                    modifier = Modifier.weight(1f)
-                )
-                ReviewStatTile(
-                    label = "Level ${progress.level}",
-                    value = "${progress.xp} XP",
-                    accent = ReviewPurple,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
-
-        // Daily Adaptive Hero Card
+        // Single clean "Next Up" Hero Card (clear primary action, zero clutter)
         item {
             Surface(
                 shape = ReviewShape,
@@ -131,15 +114,23 @@ fun SkillPathScreen(
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("ADAPTIVE DAILY SPRINT", color = ReviewAccentText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-                            Text(activeCourse.title, color = ReviewTextStrong, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                            Text(activeCourse.subtitle, color = ReviewTextMuted, fontSize = 12.sp)
+                            Text(activeCourse.title, color = ReviewAccentText, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp)
+                            Text(
+                                text = nextUpLesson?.let { "Up Next: ${it.title}" } ?: "Course Complete!",
+                                color = ReviewTextStrong,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = nextUpLesson?.subtitle ?: activeCourse.subtitle,
+                                color = ReviewTextMuted,
+                                fontSize = 12.5.sp
+                            )
                         }
-                        if (dueCount > 0) {
-                            ReviewTag("$dueCount DUE", color = ReviewWarning)
-                        } else {
-                            ReviewTag("SM-2 READY", color = ReviewSuccess)
-                        }
+                        ReviewTag(
+                            text = if (dailyGoalFrac >= 1f) "GOAL HIT" else "${progress.dailyXpToday}/${progress.dailyGoalXp} XP",
+                            color = if (dailyGoalFrac >= 1f) ReviewSuccess else ReviewAccentText
+                        )
                     }
 
                     ReviewProgressBar(
@@ -147,61 +138,71 @@ fun SkillPathScreen(
                         color = if (dailyGoalFrac >= 1f) ReviewSuccess else ReviewAccent
                     )
 
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        ReviewPrimaryButton(
-                            text = if (dueCount > 0) "Repair $dueCount Due Cards" else "Start Daily Adaptive Sprint",
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (nextUpLesson != null) {
+                            ReviewPrimaryButton(
+                                text = "Start Next Lesson",
+                                onClick = { onStartLesson(nextUpLesson) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        ReviewSecondaryButton(
+                            text = if (dueCount > 0) "Smart Review ($dueCount due)" else "Daily Mix",
+                            borderColor = if (dueCount > 0) ReviewWarning else ReviewBorderStrong,
+                            textColor = if (dueCount > 0) ReviewWarning else ReviewTextStrong,
                             onClick = onStartAdaptiveDaily,
                             modifier = Modifier.weight(1f)
                         )
                     }
-                }
-            }
-        }
 
-        // Optional Chibi Nami Daily Nudge
-        item {
-            ChibiNamiReactionBanner(
-                message = when {
-                    progress.dailyXpToday >= progress.dailyGoalXp ->
-                        "Daily XP goal smashed! Keep grinding a bonus unit if you want, or rest your brain, Senpai."
-                    dueCount > 0 ->
-                        "You have $dueCount card(s) due in SM-2 today! Clear your Daily Adaptive Sprint before they go rusty."
-                    else ->
-                        "Fresh day, fresh streak! Knock out one quick lesson on the path to keep your momentum alive."
-                },
-                accent = if (progress.dailyXpToday >= progress.dailyGoalXp) ReviewSuccess else ReviewAccent,
-                enabled = settings.chibiReactionsEnabled
-            )
-        }
-
-        // Daily Quests Panel
-        if (progress.dailyQuests.isNotEmpty()) {
-            item {
-                Surface(
-                    shape = ReviewShape,
-                    color = ReviewPanel,
-                    border = BorderStroke(1.dp, ReviewBorder),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("DAILY QUESTS", color = ReviewWarning, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-                        progress.dailyQuests.forEach { quest ->
-                            val frac = (quest.progress.toFloat() / quest.target.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text(quest.title, color = ReviewTextStrong, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-                                    Text(
-                                        if (quest.completed) "CLAIMED +${quest.xpReward} XP" else "${quest.progress}/${quest.target} (+${quest.xpReward} XP)",
-                                        color = if (quest.completed) ReviewSuccess else ReviewTextMuted,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
+                    // Compact expandable Daily Goals strip right inside the hero card
+                    if (progress.dailyQuests.isNotEmpty()) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .background(ReviewPanelDeep)
+                                .border(1.dp, ReviewBorder)
+                                .clickable { showQuests = !showQuests }
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Today's Goals: $questsDone / ${progress.dailyQuests.size} done   |   Level ${progress.level}   |   ${progress.streakFreezes} Streak Freezes",
+                                color = ReviewTextMuted,
+                                fontSize = 11.5.sp
+                            )
+                            Text(
+                                if (showQuests) "Hide" else "Details",
+                                color = ReviewAccentText,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        if (showQuests) {
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .background(ReviewPanelDeep)
+                                    .border(1.dp, ReviewBorder)
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                progress.dailyQuests.forEach { quest ->
+                                    val frac = (quest.progress.toFloat() / quest.target.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+                                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                            Text(quest.title, color = ReviewTextStrong, fontSize = 12.sp)
+                                            Text(
+                                                if (quest.completed) "Done +${quest.xpReward} XP" else "${quest.progress}/${quest.target}",
+                                                color = if (quest.completed) ReviewSuccess else ReviewTextMuted,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                        ReviewProgressBar(fraction = frac, color = if (quest.completed) ReviewSuccess else ReviewWarning)
+                                    }
                                 }
-                                ReviewProgressBar(fraction = frac, color = if (quest.completed) ReviewSuccess else ReviewWarning)
                             }
                         }
                     }
@@ -209,7 +210,25 @@ fun SkillPathScreen(
             }
         }
 
-        // Winding Duolingo-Style Unit Path
+        // Optional Chibi Nami Nudge
+        if (settings.chibiReactionsEnabled) {
+            item {
+                ChibiNamiReactionBanner(
+                    message = when {
+                        progress.dailyXpToday >= progress.dailyGoalXp ->
+                            "Daily goal cleared! You can call it a win or push ahead to the next lesson, Senpai."
+                        dueCount > 0 ->
+                            "You have $dueCount card(s) ready for Smart Review today. Knock those out before they fade!"
+                        else ->
+                            "Hit 'Start Next Lesson' above to keep your streak climbing. Easy 5 minutes!"
+                    },
+                    accent = if (progress.dailyXpToday >= progress.dailyGoalXp) ReviewSuccess else ReviewAccent,
+                    enabled = true
+                )
+            }
+        }
+
+        // Clean Aligned Unit Cards with Numbered Lessons
         items(activeCourse.units.sortedBy { it.order }, key = { it.id }) { unit ->
             val unitAccent = Color(unit.accentHex)
             val masteryPct = (AdaptiveEngine.unitMastery(unit, progress) * 100f).roundToInt()
@@ -220,105 +239,81 @@ fun SkillPathScreen(
                 border = BorderStroke(1.dp, ReviewBorder),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    // Unit Header Banner
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .background(ReviewPanelDeep)
-                            .border(1.dp, unitAccent)
-                            .padding(12.dp)
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                Text(unit.title, color = ReviewTextStrong, fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                                ReviewTag("$masteryPct% MASTERY", color = unitAccent)
-                            }
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    // Unit Header
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(unit.title, color = ReviewTextStrong, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                             if (unit.subtitle.isNotBlank()) {
                                 Text(unit.subtitle, color = ReviewTextMuted, fontSize = 12.sp)
                             }
-                            Spacer(Modifier.height(4.dp))
-                            ReviewProgressBar(fraction = masteryPct / 100f, color = unitAccent)
                         }
+                        ReviewTag("$masteryPct%", color = unitAccent)
                     }
+                    ReviewProgressBar(fraction = masteryPct / 100f, color = unitAccent)
 
-                    // Staggered 0dp Skill Path Nodes
+                    // Clean Numbered Lesson Rows
                     val sortedLessons = unit.lessons.sortedBy { it.order }
                     sortedLessons.forEachIndexed { idx, lesson ->
                         val completed = lesson.id in progress.completedLessonIds
                         val needsRepair = AdaptiveEngine.lessonNeedsRepair(lesson, progress)
+                        val isNextUp = lesson.id == nextUpLesson?.id
                         val bestAcc = progress.lessonBestAccuracy[lesson.id]?.let { "${(it * 100f).roundToInt()}%" }
 
-                        val nodeBorder = when {
+                        val rowBorder = when {
                             needsRepair -> ReviewWarning
+                            isNextUp -> unitAccent
                             completed -> ReviewSuccess
-                            else -> unitAccent
+                            else -> ReviewBorder
                         }
-                        val nodeBg = when {
+                        val rowBg = when {
                             needsRepair -> ReviewWarningBg
+                            isNextUp -> unitAccent.copy(alpha = 0.12f)
                             completed -> ReviewSuccessBg
                             else -> ReviewPanelAlt
                         }
-                        val startPad = when (idx % 3) {
-                            1 -> 26.dp
-                            2 -> 48.dp
-                            else -> 0.dp
-                        }
 
-                        Row(
-                            Modifier
+                        Surface(
+                            shape = ReviewShape,
+                            color = rowBg,
+                            border = BorderStroke(1.dp, rowBorder),
+                            modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(start = startPad),
-                            verticalAlignment = Alignment.CenterVertically
+                                .clickable { onStartLesson(lesson) }
                         ) {
-                            Surface(
-                                shape = ReviewShape,
-                                color = nodeBg,
-                                border = BorderStroke(1.dp, nodeBorder),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { onStartLesson(lesson) }
+                            Row(
+                                Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                Row(
-                                    Modifier.padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                Box(
+                                    Modifier
+                                        .size(34.dp)
+                                        .background(ReviewPanelDeep)
+                                        .border(1.dp, rowBorder),
+                                    contentAlignment = Alignment.Center
                                 ) {
-                                    Box(
-                                        Modifier
-                                            .size(38.dp)
-                                            .background(ReviewPanelDeep)
-                                            .border(1.dp, nodeBorder),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = when {
-                                                needsRepair -> Icons.Default.Refresh
-                                                completed -> Icons.Default.Check
-                                                else -> Icons.Default.PlayArrow
-                                            },
-                                            contentDescription = null,
-                                            tint = nodeBorder,
-                                            modifier = Modifier.size(20.dp)
-                                        )
+                                    if (needsRepair) {
+                                        Icon(Icons.Default.Refresh, contentDescription = null, tint = ReviewWarning, modifier = Modifier.size(18.dp))
+                                    } else if (completed) {
+                                        Icon(Icons.Default.Check, contentDescription = null, tint = ReviewSuccess, modifier = Modifier.size(18.dp))
+                                    } else {
+                                        Text("${idx + 1}", color = rowBorder, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                     }
-                                    Column(Modifier.weight(1f)) {
-                                        Text(lesson.title, color = ReviewTextStrong, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                                        Text(
-                                            "${lesson.subtitle} (${lesson.exercises.size} drills)",
-                                            color = ReviewTextMuted,
-                                            fontSize = 11.5.sp
-                                        )
-                                    }
-                                    Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                        if (needsRepair) {
-                                            ReviewTag("REPAIR", color = ReviewWarning)
-                                        } else if (completed) {
-                                            ReviewTag(bestAcc ?: "DONE", color = ReviewSuccess)
-                                        } else {
-                                            ReviewTag("START", color = unitAccent)
-                                        }
-                                    }
+                                }
+                                Column(Modifier.weight(1f)) {
+                                    Text(lesson.title, color = ReviewTextStrong, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        "${lesson.subtitle} (${lesson.exercises.size} drills)",
+                                        color = ReviewTextMuted,
+                                        fontSize = 11.5.sp
+                                    )
+                                }
+                                when {
+                                    needsRepair -> ReviewTag("REVIEW", color = ReviewWarning)
+                                    completed -> ReviewTag(bestAcc ?: "DONE", color = ReviewSuccess)
+                                    isNextUp -> ReviewTag("UP NEXT", color = unitAccent)
+                                    else -> Icon(Icons.Default.PlayArrow, contentDescription = "Start", tint = ReviewTextMuted, modifier = Modifier.size(18.dp))
                                 }
                             }
                         }
@@ -338,11 +333,16 @@ fun FormulasAndTrapsScreen(
 ) {
     var query by remember { mutableStateOf("") }
     var showTrapsTab by remember { mutableStateOf(false) }
+    var selectedUnitTag by remember(activeCourse.id) { mutableStateOf("All") }
 
-    val filteredFormulas = remember(activeCourse.id, query) {
+    val unitTags = remember(activeCourse.id) {
+        listOf("All") + activeCourse.formulas.map { it.unitTag }.distinct()
+    }
+    val filteredFormulas = remember(activeCourse.id, query, selectedUnitTag) {
         val q = query.trim().lowercase()
         activeCourse.formulas.filter { f ->
-            q.isBlank() || f.title.lowercase().contains(q) || f.equation.lowercase().contains(q) || f.note.lowercase().contains(q) || f.unitTag.lowercase().contains(q)
+            (selectedUnitTag == "All" || f.unitTag == selectedUnitTag) &&
+                (q.isBlank() || f.title.lowercase().contains(q) || f.equation.lowercase().contains(q) || f.note.lowercase().contains(q) || f.unitTag.lowercase().contains(q))
         }
     }
     val filteredTraps = remember(activeCourse.id, query) {
@@ -359,28 +359,30 @@ fun FormulasAndTrapsScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item { Spacer(Modifier.height(4.dp)) }
+
         item {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ReviewPrimaryButton(
-                    text = "Formulas (${activeCourse.formulas.size})",
+                    text = "Textbook Formulas (${activeCourse.formulas.size})",
                     color = if (!showTrapsTab) ReviewAccent else ReviewPanelAlt,
                     onClick = { showTrapsTab = false },
                     modifier = Modifier.weight(1f)
                 )
                 ReviewPrimaryButton(
-                    text = "PRC Traps (${activeCourse.traps.size})",
+                    text = "Exam Traps (${activeCourse.traps.size})",
                     color = if (showTrapsTab) ReviewWarning else ReviewPanelAlt,
                     onClick = { showTrapsTab = true },
                     modifier = Modifier.weight(1f)
                 )
             }
         }
+
         item {
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
                 singleLine = true,
-                label = { Text("Search formulas, traps, or topics...") },
+                label = { Text("Search formula, topic, or keyword...") },
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = ReviewAccent,
                     unfocusedBorderColor = ReviewBorder,
@@ -391,6 +393,35 @@ fun FormulasAndTrapsScreen(
                 ),
                 modifier = Modifier.fillMaxWidth()
             )
+        }
+
+        if (!showTrapsTab && unitTags.size > 2) {
+            item {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    unitTags.forEach { tag ->
+                        val active = tag == selectedUnitTag
+                        Surface(
+                            shape = ReviewShape,
+                            color = if (active) ReviewAccentSoft else ReviewPanel,
+                            border = BorderStroke(1.dp, if (active) ReviewAccent else ReviewBorder),
+                            modifier = Modifier.clickable { selectedUnitTag = tag }
+                        ) {
+                            Text(
+                                tag,
+                                color = if (active) ReviewAccentText else ReviewTextMuted,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         if (!showTrapsTab) {
@@ -410,18 +441,22 @@ fun FormulasAndTrapsScreen(
                         shape = ReviewShape,
                         color = ReviewPanel,
                         border = BorderStroke(1.dp, ReviewBorder),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onCopyFormula("${f.title}\n${f.equation}") }
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                Text(f.title, color = ReviewTextStrong, fontSize = 14.5.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                                Text(f.title, color = ReviewTextStrong, fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                                 ReviewTag(f.unitTag, color = ReviewAccentText)
+                                IconButton(
+                                    onClick = { onCopyFormula("${f.title}\n${f.equation}") },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(Icons.Default.ContentCopy, contentDescription = "Copy", tint = ReviewTextMuted, modifier = Modifier.size(16.dp))
+                                }
                             }
-                            ReviewFormulaBox(f.equation)
+                            TextbookEquationCard(equation = f.equation, accent = ReviewAccent, fontSize = 17.sp)
                             if (f.note.isNotBlank()) {
-                                Text(f.note, color = ReviewTextMuted, fontSize = 12.sp)
+                                TextbookRichText(text = f.note, color = ReviewTextMuted, fontSize = 12.5.sp)
                             }
                         }
                     }
@@ -452,9 +487,9 @@ fun FormulasAndTrapsScreen(
                                 Text(t.title, color = ReviewWarning, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                             }
                             if (t.mistake.isNotBlank()) {
-                                Text("Trap: ${t.mistake}", color = ReviewTextMuted, fontSize = 12.5.sp)
+                                TextbookRichText(text = "Common Trap: ${t.mistake}", color = ReviewTextMuted, fontSize = 12.5.sp)
                             }
-                            Text("Fix: ${t.fix}", color = ReviewSuccess, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            TextbookRichText(text = "Fix: ${t.fix}", color = ReviewSuccess, fontSize = 13.sp, accent = ReviewSuccess)
                         }
                     }
                 }

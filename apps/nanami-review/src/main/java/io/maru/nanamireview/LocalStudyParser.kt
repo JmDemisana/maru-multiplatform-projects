@@ -414,7 +414,7 @@ object LocalStudyParser {
                 currentHeading = line.trimStart('#').trim()
             } else if (line.startsWith("$$") && line.endsWith("$$") && line.length > 6) {
                 idx++
-                val eq = cleanMath(line.removePrefix("$$").removeSuffix("$$").trim())
+                val eq = line.removePrefix("$$").removeSuffix("$$").trim()
                 list += FormulaEntry(
                     id = "${courseId}_f_$idx",
                     courseId = courseId,
@@ -467,39 +467,11 @@ object LocalStudyParser {
         return out
     }
 
+    /**
+     * Preserves LaTeX math ($...$ and $$...$$) so the TextbookMath engine renders real stacked
+     * fractions, radicals, and Greek symbols instead of flattening them into inline ASCII.
+     */
     fun cleanMath(raw: String): String = raw
-        .replace("$$", "")
-        .replace("$", "")
-        .replace("\\text{", "")
-        .replace("\\mathrm{", "")
-        .replace("\\cdot", " * ")
-        .replace("\\times", " x ")
-        .replace("\\Omega", "ohm")
-        .replace("\\mu", "u")
-        .replace("\\pi", "pi")
-        .replace("\\theta", "theta")
-        .replace("\\omega", "w")
-        .replace("\\alpha", "alpha")
-        .replace("\\beta", "beta")
-        .replace("\\Phi", "Phi")
-        .replace("\\phi", "phi")
-        .replace("\\varepsilon", "eps")
-        .replace("\\approx", "~")
-        .replace("\\ge", ">=")
-        .replace("\\le", "<=")
-        .replace("\\implies", "=>")
-        .replace("\\parallel", "||")
-        .replace("\\circ", " deg")
-        .replace("\\frac{", "(")
-        .replace("}{", ")/(")
-        .replace("\\sqrt{", "sqrt(")
-        .replace("\\left", "")
-        .replace("\\right", "")
-        .replace("\\,", " ")
-        .replace("\\;", " ")
-        .replace("\\ ", " ")
-        .replace("{", "")
-        .replace("}", "")
         .replace(Regex("\\s+"), " ")
         .trim()
 }

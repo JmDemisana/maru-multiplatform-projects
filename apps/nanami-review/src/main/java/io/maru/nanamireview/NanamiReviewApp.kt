@@ -26,9 +26,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 enum class ReviewTab(val title: String, val icon: ImageVector) {
-    PATH("Skill Path", Icons.Default.School),
-    FORMULAS("Formulas & Traps", Icons.Default.MenuBook),
-    LIBRARY("Import & Library", Icons.Default.AddCircle),
+    PATH("Study Path", Icons.Default.School),
+    FORMULAS("Formulas", Icons.Default.MenuBook),
+    LIBRARY("Add Files", Icons.Default.AddCircle),
     SETTINGS("Settings", Icons.Default.Settings)
 }
 

@@ -16,6 +16,7 @@ on:
       - "apps/nanami-review/src/main/java/io/maru/nanamireview/NanamiReviewPlatform.kt"
       - "apps/nanami-review/src/main/java/io/maru/nanamireview/NanamiReviewRepository.kt"
       - "apps/nanami-review/src/main/java/io/maru/nanamireview/NanamiReviewTheme.kt"
+      - "apps/nanami-review/src/main/java/io/maru/nanamireview/TextbookMath.kt"
       - "apps/nanami-review/src/main/java/io/maru/nanamireview/LessonSessionScreen.kt"
       - "apps/nanami-review/src/main/java/io/maru/nanamireview/PathAndPracticeScreens.kt"
       - "apps/nanami-review/src/main/java/io/maru/nanamireview/LibraryAndSettingsScreens.kt"

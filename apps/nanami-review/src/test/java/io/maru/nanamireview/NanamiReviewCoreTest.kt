@@ -123,4 +123,23 @@ class NanamiReviewCoreTest {
         assertTrue(course.formulas.size >= 15)
         assertTrue(course.traps.size >= 10)
     }
+
+    @Test
+    fun textbookMathParserBuildsFractionsRadicalsAndScripts() {
+        val resNode = TextbookMathParser.parse("f_r = \\frac{1}{2\\pi\\sqrt{L C}}")
+        assertTrue(resNode is MathNode.RowNode)
+        val row = resNode as MathNode.RowNode
+        assertTrue(row.items.any { it is MathNode.FractionNode })
+        val frac = row.items.first { it is MathNode.FractionNode } as MathNode.FractionNode
+        assertTrue(TextbookMathParser.isTallNode(frac))
+
+        val nested = TextbookMathParser.parse("Q_s = \\frac{1}{R}\\sqrt{\\frac{L}{C}}")
+        assertTrue(TextbookMathParser.isTallNode(nested))
+
+        val asciiUpgraded = TextbookMathParser.parse("x(t) = x(inf) + [x(0+) - x(inf)] * e^(-t/tau)")
+        assertTrue(asciiUpgraded is MathNode.RowNode)
+
+        val split = TextbookMathParser.splitDisplayEquations("a = \\frac{N_1}{N_2}\nZ_1 = a^2 Z_2")
+        assertEquals(2, split.size)
+    }
 }

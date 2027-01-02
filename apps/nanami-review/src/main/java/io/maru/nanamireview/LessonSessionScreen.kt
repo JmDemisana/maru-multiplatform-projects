@@ -45,9 +45,9 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Interactive Duolingo-style lesson runner supporting all 5 exercise types:
- * MCQ, FILL_IN (fuzzy numeric + unit check), MATCH_PAIRS, TRAP_SPOTTER, and FLASHCARD (SM-2 rating).
- * Missed items automatically requeue at the end of the session until mastered.
+ * Interactive Duolingo-style lesson runner with Textbook Display Math:
+ * Supports MCQ, Quick Solve (Fill-in), Match Pairs, Trap Spotter, and Active Recall Flashcards.
+ * Missed items requeue automatically at the end so every session finishes with mastery.
  */
 @Composable
 fun LessonSessionScreen(
@@ -68,7 +68,6 @@ fun LessonSessionScreen(
     var maxCombo by remember(lesson.id) { mutableIntStateOf(0) }
     var showHint by remember(cursor) { mutableStateOf(false) }
 
-    // Per-card interaction state (reset when cursor changes)
     var submitted by remember(cursor) { mutableStateOf(false) }
     var isCorrect by remember(cursor) { mutableStateOf(false) }
     var selectedMcq by remember(cursor) { mutableIntStateOf(-1) }
@@ -76,7 +75,6 @@ fun LessonSessionScreen(
     var flashcardFlipped by remember(cursor) { mutableStateOf(false) }
     var trapChosenIsTrap by remember(cursor) { mutableStateOf<Boolean?>(null) }
 
-    // Match pairs state
     val currentItem = queue.getOrNull(cursor)
     val shuffledRight = remember(cursor, currentItem?.id) {
         currentItem?.pairs?.map { it.right }?.shuffled().orEmpty()
@@ -86,8 +84,7 @@ fun LessonSessionScreen(
     var matchedRights by remember(cursor) { mutableStateOf(emptySet<String>()) }
     var matchMistakes by remember(cursor) { mutableIntStateOf(0) }
 
-    // Completion summary state
-    var completedSummary by remember(lesson.id) { mutableStateOf<Triple<Int, Int, Int>?>(null) } // earnedXp, accPct, maxCombo
+    var completedSummary by remember(lesson.id) { mutableStateOf<Triple<Int, Int, Int>?>(null) }
 
     fun recordAndAdvance(item: ExerciseItem, ok: Boolean, qualityOverride: Int? = null) {
         if (!firstAttemptResults.containsKey(item.id)) {
@@ -104,7 +101,6 @@ fun LessonSessionScreen(
             maxCombo = max(maxCombo, combo)
         } else {
             combo = 0
-            // Requeue missed exercise for in-session repair (cap total queue so it never spirals)
             if (queue.size < originalCount * 2) {
                 queue.add(item)
             }
@@ -147,7 +143,7 @@ fun LessonSessionScreen(
         val scroll = rememberScrollState()
 
         Column(Modifier.fillMaxSize()) {
-            // Top session bar
+            // Top progress bar
             Surface(color = ReviewPanelDeep, border = BorderStroke(1.dp, ReviewBorder)) {
                 Row(
                     Modifier
@@ -161,17 +157,8 @@ fun LessonSessionScreen(
                     }
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(
-                                lesson.title,
-                                color = ReviewTextStrong,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                "${cursor + 1} / ${queue.size}",
-                                color = ReviewTextMuted,
-                                fontSize = 12.sp
-                            )
+                            Text(lesson.title, color = ReviewTextStrong, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
+                            Text("Question ${cursor + 1} of ${queue.size}", color = ReviewTextMuted, fontSize = 12.sp)
                         }
                         ReviewProgressBar(
                             fraction = progressFraction,
@@ -179,7 +166,7 @@ fun LessonSessionScreen(
                         )
                     }
                     if (combo >= 2) {
-                        ReviewTag("${combo}x COMBO", color = ReviewWarning)
+                        ReviewTag("${combo}x STREAK", color = ReviewWarning)
                     }
                 }
             }
@@ -191,7 +178,7 @@ fun LessonSessionScreen(
                     .padding(horizontal = 18.dp, vertical = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                // Tag row + optional hint toggle
+                // Header tags + Hint button
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -200,11 +187,11 @@ fun LessonSessionScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         ReviewTag(
                             text = when (currentItem.type) {
-                                ExerciseType.MCQ -> "Multiple Choice"
-                                ExerciseType.FILL_IN -> "Quick Solve"
+                                ExerciseType.MCQ -> "Choose One"
+                                ExerciseType.FILL_IN -> "Type Answer"
                                 ExerciseType.MATCH_PAIRS -> "Match Pairs"
-                                ExerciseType.TRAP_SPOTTER -> "PRC Trap Spotter"
-                                ExerciseType.FLASHCARD -> "Active Recall"
+                                ExerciseType.TRAP_SPOTTER -> "True or Trap?"
+                                ExerciseType.FLASHCARD -> "Recall Card"
                             },
                             color = ReviewAccentText
                         )
@@ -212,58 +199,64 @@ fun LessonSessionScreen(
                             ReviewTag(currentItem.topicTag, color = ReviewPurple)
                         }
                         if (cursor >= originalCount) {
-                            ReviewTag("REPAIR RETRY", color = ReviewWarning)
+                            ReviewTag("SECOND TRY", color = ReviewWarning)
                         }
                     }
 
                     if (currentItem.formulaHint.isNotBlank() || currentItem.mentalModel.isNotBlank()) {
                         Row(
                             Modifier
-                                .border(1.dp, ReviewBorder)
-                                .background(ReviewPanel)
+                                .border(1.dp, if (showHint) ReviewWarning else ReviewBorder)
+                                .background(if (showHint) ReviewWarningBg else ReviewPanel)
                                 .clickable { showHint = !showHint }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(Icons.Default.Lightbulb, contentDescription = null, tint = ReviewWarning, modifier = Modifier.size(14.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(if (showHint) "Hide Hint" else "Hint", color = ReviewWarning, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                            Spacer(Modifier.width(5.dp))
+                            Text(if (showHint) "Hide Formula Hint" else "Formula Hint", color = ReviewWarning, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
 
-                // Prompt card
+                // Question Prompt Card (Textbook Rich Text)
                 Surface(
                     shape = ReviewShape,
                     color = ReviewPanel,
                     border = BorderStroke(1.dp, ReviewBorder),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        TextbookRichText(
                             text = currentItem.prompt,
                             color = ReviewTextStrong,
                             fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            lineHeight = 23.sp
+                            mathFontSize = 17.sp,
+                            accent = ReviewAccent
                         )
                         if (showHint) {
                             if (currentItem.formulaHint.isNotBlank()) {
-                                ReviewFormulaBox("Formula Hint: ${currentItem.formulaHint}", accent = ReviewWarning)
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text("FORMULA HINT", color = ReviewWarning, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.9.sp)
+                                    TextbookEquationCard(
+                                        equation = currentItem.formulaHint,
+                                        accent = ReviewWarning,
+                                        fontSize = 16.sp
+                                    )
+                                }
                             }
                             if (currentItem.mentalModel.isNotBlank()) {
-                                Text(
-                                    "Mental Model: ${currentItem.mentalModel}",
+                                TextbookRichText(
+                                    text = "Intuition: ${currentItem.mentalModel}",
                                     color = ReviewTextMuted,
-                                    fontSize = 12.5.sp,
-                                    lineHeight = 18.sp
+                                    fontSize = 12.5.sp
                                 )
                             }
                         }
                     }
                 }
 
-                // Exercise Type Interactive Renderer
+                // Exercise Interaction Block
                 when (currentItem.type) {
                     ExerciseType.MCQ -> {
                         val letters = listOf("A", "B", "C", "D", "E", "F")
@@ -282,6 +275,7 @@ fun LessonSessionScreen(
                                     isChosen -> ReviewAccentSoft
                                     else -> ReviewPanel
                                 }
+                                val styledOpt = remember(opt) { TextbookMathParser.formatInlineProse(opt, ReviewTextStrong) }
                                 Surface(
                                     shape = ReviewShape,
                                     color = bgColor,
@@ -309,7 +303,7 @@ fun LessonSessionScreen(
                                                 fontSize = 12.sp
                                             )
                                         }
-                                        Text(opt, color = ReviewTextStrong, fontSize = 14.sp)
+                                        Text(styledOpt, color = ReviewTextStrong, fontSize = 14.5.sp)
                                     }
                                 }
                             }
@@ -324,8 +318,8 @@ fun LessonSessionScreen(
                             singleLine = true,
                             label = {
                                 Text(
-                                    if (currentItem.unitHint.isNotBlank()) "Type answer (${currentItem.unitHint})"
-                                    else "Type your exact answer"
+                                    if (currentItem.unitHint.isNotBlank()) "Enter number (${currentItem.unitHint})"
+                                    else "Type your answer"
                                 )
                             },
                             colors = OutlinedTextFieldDefaults.colors(
@@ -340,9 +334,9 @@ fun LessonSessionScreen(
                         )
                         if (submitted && !isCorrect && currentItem.acceptedAnswers.isNotEmpty()) {
                             Text(
-                                "Accepted answer: ${currentItem.acceptedAnswers.first()}",
+                                "Correct answer: ${currentItem.acceptedAnswers.first()}",
                                 color = ReviewSuccess,
-                                fontSize = 13.sp,
+                                fontSize = 13.5.sp,
                                 fontWeight = FontWeight.Bold
                             )
                         }
@@ -350,7 +344,7 @@ fun LessonSessionScreen(
 
                     ExerciseType.TRAP_SPOTTER -> {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            listOf(true to "PRC TRAP! (False)", false to "VALID RULE (True)").forEach { (choiceIsTrap, label) ->
+                            listOf(true to "That's a Trap! (False)", false to "That's Correct (True)").forEach { (choiceIsTrap, label) ->
                                 val selected = trapChosenIsTrap == choiceIsTrap
                                 val isActual = currentItem.isTrapStatement == choiceIsTrap
                                 val borderColor = when {
@@ -382,16 +376,33 @@ fun LessonSessionScreen(
                     }
 
                     ExerciseType.MATCH_PAIRS -> {
-                        Text(
-                            "Tap a Left concept, then tap its matching Right rule (${matchedLefts.size}/${currentItem.pairs.size} matched).",
-                            color = ReviewTextMuted,
-                            fontSize = 12.sp
-                        )
+                        val helperText = if (selectedLeft != null) {
+                            "Now tap the matching box on the RIGHT column (${matchedLefts.size}/${currentItem.pairs.size} matched)"
+                        } else {
+                            "Step 1: Tap any item on the LEFT column (${matchedLefts.size}/${currentItem.pairs.size} matched)"
+                        }
+                        Surface(
+                            shape = ReviewShape,
+                            color = if (selectedLeft != null) ReviewAccentSoft else ReviewPanelDeep,
+                            border = BorderStroke(1.dp, if (selectedLeft != null) ReviewAccent else ReviewBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                helperText,
+                                color = if (selectedLeft != null) ReviewAccentText else ReviewTextMuted,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            )
+                        }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 currentItem.pairs.forEach { pair ->
                                     val done = pair.left in matchedLefts
                                     val sel = selectedLeft == pair.left
+                                    val leftStyled = remember(pair.left, done) {
+                                        TextbookMathParser.formatInlineProse(pair.left, if (done) ReviewSuccess else ReviewTextStrong)
+                                    }
                                     Surface(
                                         shape = ReviewShape,
                                         color = when {
@@ -409,16 +420,14 @@ fun LessonSessionScreen(
                                         ),
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clickable(enabled = !done && !submitted) {
-                                                selectedLeft = pair.left
-                                            }
+                                            .clickable(enabled = !done && !submitted) { selectedLeft = pair.left }
                                     ) {
                                         Text(
-                                            pair.left,
+                                            leftStyled,
                                             color = if (done) ReviewSuccess else ReviewTextStrong,
-                                            fontSize = 12.5.sp,
+                                            fontSize = 13.sp,
                                             fontWeight = FontWeight.SemiBold,
-                                            modifier = Modifier.padding(10.dp)
+                                            modifier = Modifier.padding(11.dp)
                                         )
                                     }
                                 }
@@ -426,6 +435,9 @@ fun LessonSessionScreen(
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 shuffledRight.forEach { rightText ->
                                     val done = rightText in matchedRights
+                                    val rightStyled = remember(rightText, done) {
+                                        TextbookMathParser.formatInlineProse(rightText, if (done) ReviewSuccess else ReviewTextStrong)
+                                    }
                                     Surface(
                                         shape = ReviewShape,
                                         color = if (done) ReviewSuccessBg else ReviewPanelAlt,
@@ -452,17 +464,17 @@ fun LessonSessionScreen(
                                             }
                                     ) {
                                         Text(
-                                            rightText,
+                                            rightStyled,
                                             color = if (done) ReviewSuccess else ReviewTextStrong,
-                                            fontSize = 12.5.sp,
-                                            modifier = Modifier.padding(10.dp)
+                                            fontSize = 13.sp,
+                                            modifier = Modifier.padding(11.dp)
                                         )
                                     }
                                 }
                             }
                         }
                         if (matchMistakes > 0 && !submitted) {
-                            Text("Misses: $matchMistakes (keep going until all pairs lock in!)", color = ReviewWarning, fontSize = 12.sp)
+                            Text("Wrong pairs tried: $matchMistakes (keep matching until all pairs turn green)", color = ReviewWarning, fontSize = 12.sp)
                         }
                     }
 
@@ -477,22 +489,22 @@ fun LessonSessionScreen(
                         ) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text(
-                                    if (flashcardFlipped) "ANSWER REVEALED" else "TAP CARD TO REVEAL ANSWER",
+                                    if (flashcardFlipped) "ANSWER" else "TAP TO REVEAL ANSWER",
                                     color = if (flashcardFlipped) ReviewSuccess else ReviewAccentText,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
                                     letterSpacing = 0.9.sp
                                 )
                                 if (flashcardFlipped) {
-                                    Text(
-                                        currentItem.backAnswer.ifBlank { currentItem.explanation },
+                                    TextbookRichText(
+                                        text = currentItem.backAnswer.ifBlank { currentItem.explanation },
                                         color = ReviewTextStrong,
                                         fontSize = 14.5.sp,
-                                        lineHeight = 21.sp
+                                        accent = ReviewSuccess
                                     )
                                 } else {
                                     Text(
-                                        "Try recalling the exact rule or formula out loud first, then tap to check!",
+                                        "Say the answer in your head first, then tap to check yourself.",
                                         color = ReviewTextMuted,
                                         fontSize = 13.sp
                                     )
@@ -502,7 +514,7 @@ fun LessonSessionScreen(
                     }
                 }
 
-                // Feedback & Explanation panel
+                // Step-by-Step Textbook Solution Panel
                 if (submitted) {
                     val accent = if (isCorrect) ReviewSuccess else ReviewDanger
                     Surface(
@@ -511,7 +523,7 @@ fun LessonSessionScreen(
                         border = BorderStroke(1.dp, accent),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Icon(
                                     if (isCorrect) Icons.Default.Check else Icons.Default.Close,
@@ -520,7 +532,7 @@ fun LessonSessionScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Text(
-                                    if (isCorrect) "CLEAN HIT!" else "QUEUED FOR REPAIR!",
+                                    if (isCorrect) "CORRECT!" else "NOT QUITE — WE WILL RETRY THIS ONE",
                                     color = accent,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 13.sp
@@ -532,14 +544,19 @@ fun LessonSessionScreen(
                                 currentItem.explanation
                             }
                             if (body.isNotBlank()) {
-                                Text(body, color = ReviewTextStrong, fontSize = 13.sp, lineHeight = 19.sp)
+                                TextbookRichText(
+                                    text = body,
+                                    color = ReviewTextStrong,
+                                    fontSize = 13.5.sp,
+                                    mathFontSize = 16.sp,
+                                    accent = accent
+                                )
                             }
                             if (settings.showMentalModelsByDefault && currentItem.mentalModel.isNotBlank()) {
-                                Text(
-                                    "Mental Model: ${currentItem.mentalModel}",
+                                TextbookRichText(
+                                    text = "Intuition: ${currentItem.mentalModel}",
                                     color = ReviewTextMuted,
-                                    fontSize = 12.sp,
-                                    lineHeight = 17.sp
+                                    fontSize = 12.5.sp
                                 )
                             }
                         }
@@ -548,12 +565,12 @@ fun LessonSessionScreen(
                     ChibiNamiReactionBanner(
                         message = if (isCorrect) {
                             when {
-                                combo >= 4 -> "Whoa, ${combo}x combo?! Don't get cocky now, Senpai, keep that pace!"
-                                combo >= 2 -> "Not bad at all, Senpai! Your board exam instincts are waking up."
-                                else -> "Correct! Obviously my coaching is paying off, hmph."
+                                combo >= 4 -> "Whoa, ${combo}x in a row?! Keep that momentum rolling, Senpai!"
+                                combo >= 2 -> "Clean solve, Senpai! Your board exam instincts are getting sharp."
+                                else -> "Nice! Obviously my coaching is paying off, hmph."
                             }
                         } else {
-                            "Ehh, tripped on that one, baka! No worries, I put it at the end of this set so we lock it in."
+                            "Ehh, tripped on that one! No stress, I lined it up again at the end of this lesson so it sticks."
                         },
                         accent = accent,
                         enabled = settings.chibiReactionsEnabled
@@ -563,18 +580,19 @@ fun LessonSessionScreen(
 
             // Bottom Action Bar
             Surface(color = ReviewPanelDeep, border = BorderStroke(1.dp, ReviewBorder)) {
-                Box(Modifier.fillMaxWidth().padding(12.dp)) {
+                Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (currentItem.type == ExerciseType.FLASHCARD && !submitted) {
                         if (!flashcardFlipped) {
                             ReviewPrimaryButton(
-                                text = "Reveal Answer",
+                                text = "Show Answer",
                                 onClick = { flashcardFlipped = true },
                                 modifier = Modifier.fillMaxWidth()
                             )
                         } else {
+                            Text("How well did you recall it?", color = ReviewTextMuted, fontSize = 11.5.sp)
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 ReviewPrimaryButton(
-                                    text = "Again",
+                                    text = "Forgot",
                                     color = ReviewDanger,
                                     onClick = {
                                         submitted = true
@@ -594,7 +612,7 @@ fun LessonSessionScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                                 ReviewPrimaryButton(
-                                    text = "Good",
+                                    text = "Got It",
                                     color = ReviewAccent,
                                     onClick = {
                                         submitted = true
@@ -642,15 +660,14 @@ fun LessonSessionScreen(
                             )
                         } else {
                             Text(
-                                "Complete all pairs above to continue.",
+                                "Match all pairs above to finish this card.",
                                 color = ReviewTextMuted,
-                                fontSize = 12.5.sp,
-                                modifier = Modifier.align(Alignment.Center)
+                                fontSize = 12.5.sp
                             )
                         }
                     } else {
                         ReviewPrimaryButton(
-                            text = if (cursor + 1 < queue.size) "Continue" else "Finish & Claim XP",
+                            text = if (cursor + 1 < queue.size) "Next Question" else "Finish Lesson",
                             color = if (isCorrect) ReviewSuccess else ReviewAccent,
                             onClick = { goNext() },
                             modifier = Modifier.fillMaxWidth()
@@ -680,22 +697,22 @@ private fun LessonCelebrationView(
     ) {
         Icon(Icons.Default.Star, contentDescription = null, tint = ReviewWarning, modifier = Modifier.size(48.dp))
         Spacer(Modifier.height(10.dp))
-        Text("LESSON COMPLETE!", color = ReviewSuccess, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
+        Text("LESSON COMPLETE", color = ReviewSuccess, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
         Text(lessonTitle, color = ReviewTextStrong, fontSize = 22.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(18.dp))
 
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             ReviewStatTile("XP Earned", "+$earnedXp XP", accent = ReviewAccentText, modifier = Modifier.weight(1f))
             ReviewStatTile("Accuracy", "$accuracyPct%", accent = if (accuracyPct >= 80) ReviewSuccess else ReviewWarning, modifier = Modifier.weight(1f))
-            ReviewStatTile("Best Combo", "${maxCombo}x", accent = ReviewWarning, modifier = Modifier.weight(1f))
+            ReviewStatTile("Best Streak", "${maxCombo}x", accent = ReviewWarning, modifier = Modifier.weight(1f))
         }
         Spacer(Modifier.height(16.dp))
 
         ChibiNamiReactionBanner(
             message = if (accuracyPct >= 90) {
-                "Whoa, $accuracyPct% accuracy?! Fine, I admit it, you are seriously locked in for PRC boards, Senpai!"
+                "Whoa, $accuracyPct% accuracy?! Fine, I admit it, you are locked in for boards, Senpai!"
             } else {
-                "Good session! Any shaky cards are now scheduled in your SM-2 Daily Adaptive Sprint so you crush them tomorrow."
+                "Solid run! Any tricky cards are automatically lined up in Smart Review so they stick tomorrow."
             },
             accent = ReviewSuccess,
             enabled = chibiEnabled
@@ -703,7 +720,7 @@ private fun LessonCelebrationView(
 
         Spacer(Modifier.height(22.dp))
         ReviewPrimaryButton(
-            text = "Back to Skill Path",
+            text = "Back to Study Path",
             onClick = onDone,
             modifier = Modifier.fillMaxWidth()
         )

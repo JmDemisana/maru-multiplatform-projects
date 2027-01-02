@@ -44,6 +44,7 @@ val syncSharedNanamiReviewCore by tasks.registering(Sync::class) {
             "io/maru/nanamireview/NanamiReviewPlatform.kt",
             "io/maru/nanamireview/NanamiReviewRepository.kt",
             "io/maru/nanamireview/NanamiReviewTheme.kt",
+            "io/maru/nanamireview/TextbookMath.kt",
             "io/maru/nanamireview/LessonSessionScreen.kt",
             "io/maru/nanamireview/PathAndPracticeScreens.kt",
             "io/maru/nanamireview/LibraryAndSettingsScreens.kt",

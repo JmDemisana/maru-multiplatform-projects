@@ -293,25 +293,7 @@ fun ReviewSecondaryButton(
 
 @Composable
 fun ReviewFormulaBox(text: String, accent: Color = ReviewAccent, modifier: Modifier = Modifier) {
-    Box(
-        modifier
-            .fillMaxWidth()
-            .background(ReviewPanelDeep)
-            .border(1.dp, ReviewBorder)
-            .padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 8.dp)
-    ) {
-        Row {
-            Box(Modifier.width(3.dp).height(20.dp).background(accent))
-            Spacer(Modifier.width(10.dp))
-            Text(
-                text = text,
-                color = Color(0xFFDCE8F8),
-                fontFamily = FontFamily.Monospace,
-                fontSize = 12.5.sp,
-                lineHeight = 18.sp
-            )
-        }
-    }
+    TextbookEquationCard(equation = text, accent = accent, modifier = modifier)
 }
 
 @Composable
