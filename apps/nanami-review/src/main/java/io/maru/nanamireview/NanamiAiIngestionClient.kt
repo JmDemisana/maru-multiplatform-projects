@@ -46,7 +46,7 @@ object NanamiAiIngestionClient {
                       "exercises": [
                         {
                           "type": "MCQ | FILL_IN | MATCH_PAIRS | TRAP_SPOTTER | FLASHCARD",
-                          "prompt": "Clear question using LaTeX math like $V_{\\text{th}} = 12\\text{ V}$ or $$f_r = \\frac{1}{2\\pi\\sqrt{LC}}$$",
+                          "prompt": "Clear question using LaTeX math like ${'$'}V_{\\text{th}} = 12\\text{ V}${'$'} or ${'$'}${'$'}f_r = \\frac{1}{2\\pi\\sqrt{LC}}${'$'}${'$'}",
                           "options": ["A text", "B text", "C text", "D text"],
                           "correctIndex": 0,
                           "acceptedAnswers": ["42", "42 ohm"],
